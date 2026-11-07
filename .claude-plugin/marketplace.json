@@ -1,0 +1,15 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "orchestra",
+  "description": "Claude Code orchestrates, Codex CLI implements.",
+  "owner": { "name": "gzliangjiahao" },
+  "plugins": [
+    {
+      "name": "orchestra",
+      "description": "Opt-in orchestration mode: Claude Code plans, reviews and integrates; Codex CLI workers implement, in the main checkout or in git worktrees for parallel work.",
+      "version": "0.1.0",
+      "source": "./plugins/orchestra",
+      "category": "development"
+    }
+  ]
+}

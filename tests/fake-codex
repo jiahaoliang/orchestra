@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stand-in for the Codex CLI in tests. Records argv (one arg per line, runs separated
+# by "----"), emits a thread id, writes the -o report and a rollout file.
+if [ "${1:-}" = --version ]; then echo "codex-cli 0.0.0-fake"; exit 0; fi
+log=${FAKE_CODEX_LOG:?}
+{ printf '%s\n' "$@"; echo ----; } >>"$log"
+out="" prev="" model="" sid=""
+for a in "$@"; do
+  [ "$prev" = -o ] && out=$a
+  [ "$prev" = -m ] && model=$a
+  [ "$prev" = resume ] && sid=$a
+  prev=$a
+done
+cat >"$log.prompt"
+tid=${sid:-${FAKE_THREAD_ID:-11111111-2222-3333-4444-555555555555}}
+mkdir -p "$CODEX_HOME/sessions/2026/01/01"
+echo "{\"type\":\"turn_context\",\"payload\":{\"model\":\"${model:-cfgmodel}\",\"effort\":\"high\"}}" \
+  >>"$CODEX_HOME/sessions/2026/01/01/rollout-2026-01-01T00-00-00-$tid.jsonl"
+echo "{\"type\":\"thread.started\",\"thread_id\":\"$tid\"}"
+echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"working on it"}}'
+echo '{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc ls"}}'
+[ -n "${FAKE_CODEX_TOUCH:-}" ] && echo change >"$FAKE_CODEX_TOUCH"
+sleep "${FAKE_CODEX_SLEEP:-0}"
+[ -n "$out" ] && printf '**Status:** %s\n\nfake report\n' "${FAKE_CODEX_STATUS:-COMPLETED}" >"$out"
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+exit "${FAKE_CODEX_EXIT:-0}"

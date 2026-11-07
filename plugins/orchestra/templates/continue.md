@@ -1,0 +1,1 @@
+Orchestrator note: your previous run was interrupted (the process was killed) before you finished. Your partial changes are still in this worktree. Continue the same assignment from where you left off: inspect `git status` and `git diff` to see what is done, finish the remaining items, run the required validation, and send the completion report.

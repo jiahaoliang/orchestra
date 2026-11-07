@@ -1,0 +1,7 @@
+{
+  "name": "orchestra",
+  "version": "0.1.0",
+  "description": "Opt-in orchestration mode: Claude Code plans, defines contracts, reviews and integrates; Codex CLI workers implement scoped tasks, in the main checkout or in git worktrees for parallel work.",
+  "author": { "name": "gzliangjiahao" },
+  "keywords": ["codex", "orchestration", "multi-agent", "git-worktree"]
+}
