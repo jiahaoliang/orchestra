@@ -1,22 +1,40 @@
 # orchestra
 
-A Claude Code plugin for an opt-in orchestration mode. **Claude Code** conducts: it interprets requirements, designs contracts, schedules work, reviews diffs and integrates. **Codex CLI** workers play: they implement scoped tasks.
+A Claude Code plugin for an opt-in orchestration mode. **Claude Code** conducts: it interprets requirements, designs contracts, schedules work, reviews diffs and integrates. Workers play: they implement scoped tasks. The workers are either **Codex CLI** processes (`/orchestra:codex`) or Claude **subagents** (`/orchestra:claude`).
 
-Nothing happens unless you ask for it. The plugin's skill is user-invoked only (`disable-model-invocation: true`), so Claude never enters this mode on its own:
+Nothing happens unless you ask for it. Both skills are user-invoked only (`disable-model-invocation: true`), so Claude never enters this mode on its own:
 
 ```
 /orchestra:codex <development task>
 /orchestra:codex --model gpt-x --effort high <development task>
+
+/orchestra:claude <development task>
+/orchestra:claude --model opus --effort high <development task>
 ```
 
 ## What you get
 
-- **`codex` skill** (`/orchestra:codex`): the orchestrator playbook (understand → plan and define contracts → write worker prompts → launch and monitor → review → integrate → report), with safety rules learned in practice.
-- **`orch` CLI** (`plugins/orchestra/bin/orch`, bash): process supervision that a prompt cannot provide. Claude calls it by path; it is not put on your PATH.
+- **`codex` skill** (`/orchestra:codex`): the orchestrator playbook (understand → plan and define contracts → write worker prompts → launch and monitor → review → integrate → report), with safety rules learned in practice. Workers are Codex CLI processes.
+- **`claude` skill** (`/orchestra:claude`): the same playbook with Claude subagents as workers (Agent tool, `isolation: "worktree"` for parallel tasks). Workers default to Sonnet at xhigh effort, and the lead stays in contact with them while they work.
+- **`orch` CLI** (`plugins/orchestra/bin/orch`, bash): process supervision that a prompt cannot provide. Claude calls it by path; it is not put on your PATH. The `claude` skill uses it only to read the shared settings (`orch config get`).
   - Composes each worker prompt: the task, then the project rules, then the standard worker rules and report format.
   - Detached launch, `wait`, `status`, `log`, `report`, `resume`, `--continue` after interruptions, `stop`.
   - Concurrency limit, timeout, disk usage of worktrees, and a `cleanup` that refuses uncommitted or unmerged work.
 - **Templates**: worker task, standard worker footer (operating rules + completion report), continue prompt, project config.
+
+## Codex or subagent workers
+
+| | `/orchestra:codex` | `/orchestra:claude` |
+|---|---|---|
+| Worker | Codex CLI process started by `orch` | Claude subagent started with the Agent tool |
+| Default model | follows `~/.codex/config.toml` | `sonnet` at `xhigh` effort (`CLAUDE_MODEL`, `CLAUDE_EFFORT`) |
+| Talking to a worker | follow-up prompts between runs (`orch resume`) | `SendMessage` at any time: workers ask the lead questions, the lead steers them, a finished worker resumes with its context |
+| Parallel worktrees | `orch run --worktree` | Agent `isolation: "worktree"` |
+| Commits | impossible (sandbox keeps `.git` read-only) | forbidden by the worker rules, checked through the diff |
+| Supervision | `orch status/wait/stop/resume`, timeout | harness notifications, `ListAgents`, `TaskStop` |
+| Worktree cleanup | `orch worktrees`, `orch cleanup` | `git worktree list`, `git worktree remove` |
+
+Both modes follow the same rules for concurrency: at most `MAX_WORKERS` (default 3) workers run at once, and the lead never exceeds it on its own. If a plan needs more, the lead asks you, and applies your answer for the session (`ORCH_MAX_WORKERS=<n>`) or as the project default (`orch config set MAX_WORKERS <n>`).
 
 ## Where workers run
 
@@ -24,6 +42,13 @@ Nothing happens unless you ask for it. The plugin's skill is user-invoked only (
 - **Parallel tasks**: `orch run <TASK> --worktree` gives each task its own git worktree and branch. Every worktree keeps its own build outputs (a Rust `target/` is often several GB), so worktrees are used only for tasks that really run at the same time.
 
 Worktrees are never deleted behind your back. Claude reports them, with their sizes, at the start of a session and in its final report, and removes them only when you agree. Two commands help: `orch worktrees` lists them with size and merge state, and `orch cleanup --merged --delete-branch` removes those that are merged and clean.
+
+## Subagent model and effort
+
+`/orchestra:claude` workers use `CLAUDE_MODEL` (default `sonnet`) and `CLAUDE_EFFORT` (default `xhigh`). Accepted values are the ones the Agent tool takes: model `sonnet`, `opus`, `haiku`, `fable`; effort `low`, `medium`, `high`, `xhigh`, `max`. At the start of every session Claude tells you what the workers will use. To change them:
+
+- per project: `orch config set CLAUDE_MODEL <alias>` / `orch config set CLAUDE_EFFORT <level>` (written to `.orchestra/config.local`; `orch config unset CLAUDE_MODEL` reverts), or just tell Claude;
+- for one session: `/orchestra:claude --model <alias> --effort <level> ...`.
 
 ## Codex model and reasoning effort
 
@@ -46,7 +71,7 @@ To install from a local checkout instead, use `claude plugin marketplace add /pa
 
 Restart Claude Code (or run `/reload-plugins`) to load it. The installed copy is a snapshot: after changing the source, commit, then run `claude plugin marketplace update orchestra && claude plugin update orchestra@orchestra`.
 
-Requirements: bash, git, and a Codex CLI with `codex exec --json` and `codex exec resume`. Tested with codex-cli 0.166.0 on Linux. `setsid` and GNU `timeout` are optional.
+Requirements: bash and git. `/orchestra:codex` also needs a Codex CLI with `codex exec --json` and `codex exec resume` (tested with codex-cli 0.166.0 on Linux; `setsid` and GNU `timeout` are optional). `/orchestra:claude` needs no Codex.
 
 ## Project setup (optional)
 
@@ -59,7 +84,7 @@ Personal overrides such as the model go in `.orchestra/config.local`, which is u
 
 Worker prompts and logs live outside the repository in `<repo-parent>/<repo>-orch/`, and worktrees in `<repo-parent>/<repo>-wt/`. Both locations are configurable.
 
-Run `orch help` for the full command list. Settings, file layout and troubleshooting are documented in [skills/codex/reference.md](plugins/orchestra/skills/codex/reference.md).
+Run `orch help` for the full command list. Settings, file layout and troubleshooting are documented in [skills/codex/reference.md](plugins/orchestra/skills/codex/reference.md); the subagent worker prompt template is [skills/claude/worker-prompt.md](plugins/orchestra/skills/claude/worker-prompt.md).
 
 ## Development
 

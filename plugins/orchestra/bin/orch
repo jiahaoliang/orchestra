@@ -3,10 +3,11 @@
 # Runs Codex CLI workers for a Claude Code orchestrator, in the main checkout or in
 # isolated git worktrees: per-project config, model/effort resolution, detached
 # launch, wait, resume, stop, status, disk usage and safe cleanup. See `orch help`.
+# The same config also holds the settings of the /orchestra:claude subagent workers.
 set -uo pipefail
 shopt -u patsub_replacement 2>/dev/null || true
 
-ORCH_VERSION=0.1.0
+ORCH_VERSION=0.2.0
 SELF=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")
 PLUGIN_ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
 TEMPLATES=$PLUGIN_ROOT/templates
@@ -14,7 +15,7 @@ CODEX_BIN=${ORCH_CODEX_BIN:-codex}
 CODEX_HOME_DIR=${CODEX_HOME:-$HOME/.codex}
 PROJECT_DIR_NAME=.orchestra
 
-CONFIG_KEYS="WORKSPACE MODEL EFFORT SANDBOX NETWORK WRITABLE_DIRS GIT_DIR_WRITABLE CHECK_CMD MAX_WORKERS TIMEOUT BASE BRANCH_PREFIX STATE_DIR WORKTREE_ROOT"
+CONFIG_KEYS="WORKSPACE MODEL EFFORT CLAUDE_MODEL CLAUDE_EFFORT SANDBOX NETWORK WRITABLE_DIRS GIT_DIR_WRITABLE CHECK_CMD MAX_WORKERS TIMEOUT BASE BRANCH_PREFIX STATE_DIR WORKTREE_ROOT"
 
 die() { echo "orch: $*" >&2; exit 2; }
 warn() { echo "orch: warning: $*" >&2; }
@@ -44,7 +45,8 @@ Workers
       --base REF             Base for a new worktree branch (default BASE or current branch)
       --model M --effort E   One-off model / reasoning effort override
       --foreground           Run in the foreground (blocks until the worker exits)
-      --force                Ignore MAX_WORKERS
+      --force                Ignore MAX_WORKERS (only with the user's consent; prefer
+                             ORCH_MAX_WORKERS=<n> so the approved number still applies)
       --new-session          Archive the previous session's logs and start a new session
   resume <TASK> (--prompt FILE | --continue) [--model M] [--effort E] [--foreground]
                              Send a follow-up to the worker's Codex session;
@@ -69,6 +71,8 @@ Other
 Settings precedence: run/resume flags > ORCH_<KEY> environment > .orchestra/config.local
 > .orchestra/config > defaults. Empty MODEL / EFFORT = follow the Codex config
 ($CODEX_HOME/config.toml), i.e. orch passes no override and Codex decides.
+CLAUDE_MODEL (default sonnet) / CLAUDE_EFFORT (default xhigh) are read by the
+/orchestra:claude skill for its subagent workers; orch itself does not use them.
 EOF
 }
 
@@ -150,6 +154,8 @@ load_config() {
   setcfg WORKSPACE in-place default
   setcfg MODEL "" default
   setcfg EFFORT "" default
+  setcfg CLAUDE_MODEL sonnet default
+  setcfg CLAUDE_EFFORT xhigh default
   setcfg SANDBOX workspace-write default
   setcfg NETWORK false default
   setcfg WRITABLE_DIRS "" default
@@ -357,6 +363,8 @@ cmd_config() {
   printf '%-16s %-24s [%s]\n' "model:" "$DESC_VALUE" "$DESC_SOURCE"
   describe_setting EFFORT model_reasoning_effort
   printf '%-16s %-24s [%s]\n' "reasoning:" "$DESC_VALUE" "$DESC_SOURCE"
+  printf '%-16s %-24s [%s]\n' "subagent model:" "$(cfg CLAUDE_MODEL)" "$(src CLAUDE_MODEL) — /orchestra:claude workers"
+  printf '%-16s %-24s [%s]\n' "subagent effort:" "$(cfg CLAUDE_EFFORT)" "$(src CLAUDE_EFFORT) — /orchestra:claude workers"
   if truthy "$(cfg NETWORK)"; then net="network on"; else net="network off"; fi
   printf '%-16s %s\n' "sandbox:" "$(cfg SANDBOX), $net"
   roots=$(writable_roots | tr '\n' ' ')
@@ -392,6 +400,7 @@ cmd_config() {
   echo "Change model/effort for this project: orch config set MODEL <name> | orch config set EFFORT <level>"
   echo "  (stored in $PROJECT_DIR_NAME/config.local; 'orch config unset MODEL' follows the Codex config again)"
   echo "One-off: orch run|resume <TASK> --model <name> --effort <level>"
+  echo "Subagent workers (/orchestra:claude): orch config set CLAUDE_MODEL <alias> | CLAUDE_EFFORT <level>"
   [ -n "$cpath" ] || { warn "Codex CLI not found on PATH"; return 1; }
   command -v setsid >/dev/null || warn "setsid not found; workers are started with nohup only"
   command -v timeout >/dev/null || warn "timeout not found; TIMEOUT is not enforced"

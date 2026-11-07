@@ -31,12 +31,14 @@ Sources, highest first: `run`/`resume` flags → `ORCH_<KEY>` environment variab
 | `WORKSPACE` | `in-place` | `in-place`: workers run in the main checkout, one at a time, on a clean tree. `worktree`: every worker gets its own worktree. `--worktree` / `--in-place` override per run |
 | `MODEL` | empty | Codex model; empty = follow the Codex config |
 | `EFFORT` | empty | `model_reasoning_effort`; empty = follow the Codex config |
+| `CLAUDE_MODEL` | `sonnet` | Model alias for the subagent workers of `/orchestra:claude` (`sonnet`, `opus`, `haiku`, `fable`); `orch` itself does not use it |
+| `CLAUDE_EFFORT` | `xhigh` | Effort for those subagent workers (`low`, `medium`, `high`, `xhigh`, `max`); not used by `orch` itself |
 | `SANDBOX` | `workspace-write` | `read-only`, `workspace-write` or `danger-full-access` |
 | `NETWORK` | `false` | Network access in the workspace-write sandbox |
 | `WRITABLE_DIRS` | empty | Extra writable roots, space-separated (`~` and repo-relative allowed) |
 | `GIT_DIR_WRITABLE` | `false` | Add the repository's git directory to the writable roots |
 | `CHECK_CMD` | empty | Command every worker must run and pass before finishing |
-| `MAX_WORKERS` | `3` | Concurrent worker limit enforced by `orch run` |
+| `MAX_WORKERS` | `3` | Concurrent worker limit enforced by `orch run`; the orchestrator asks the user before exceeding it (see below) |
 | `TIMEOUT` | `3h` | Per run, GNU `timeout` syntax; `0` = none |
 | `BASE` | current branch | Base for new worker branches |
 | `BRANCH_PREFIX` | `wt/` | Worker branch = prefix + lowercased task id |
@@ -48,6 +50,15 @@ Sources, highest first: `run`/`resume` flags → `ORCH_<KEY>` environment variab
 With `MODEL` / `EFFORT` empty, `orch` passes no `-m` / `model_reasoning_effort` to Codex, so Codex uses `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`). `orch config` reads that file (its top level, or the `[profiles.<name>]` table selected by a top-level `profile`) only to display the value. After a worker starts, `orch status` shows the model and effort Codex actually recorded in its session rollout file (`$CODEX_HOME/sessions/**/rollout-*-<session>.jsonl`).
 
 A resumed session uses the settings in effect at resume time, plus any `--model` / `--effort` flags given to `resume`.
+
+### Raising the worker limit
+
+`MAX_WORKERS` (default 3) is a cap the orchestrator does not exceed on its own. When a plan needs more concurrent workers, the orchestrator asks the user. If the user approves a higher number:
+
+- for this session only: prefix every `orch run` with `ORCH_MAX_WORKERS=<n>`; `orch` then enforces the approved number instead of the default;
+- as the project default: `orch config set MAX_WORKERS <n>` (stored in `.orchestra/config.local`).
+
+`--force` removes the limit altogether; use it only when the user explicitly asks for no limit.
 
 ## In place or worktree
 

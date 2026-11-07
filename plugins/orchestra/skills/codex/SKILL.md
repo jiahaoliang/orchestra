@@ -20,7 +20,7 @@ Reply to the user in their language.
 1. Run `orch config`. If Codex is missing or the command fails, stop and tell the user.
 2. In your first reply, before planning, tell the user in a few lines:
    - the Codex **model** and **reasoning effort** workers will use, and where each comes from (by default they follow the Codex config `~/.codex/config.toml`; `orch` then passes no override);
-   - sandbox and network, and the maximum number of concurrent workers;
+   - sandbox and network, and the maximum number of concurrent workers (`MAX_WORKERS`, default 3: a cap you will not exceed without asking the user, see section 2);
    - if `orch config` reports a `disk:` line, how many worker worktrees are left over and how much space they use, and which ones `orch worktrees` marks as removable. Offer to remove them; remove only what the user agrees to;
    - how to change it: tell you, and you run `orch config set MODEL <name>` / `orch config set EFFORT <level>` (saved for this project in `.orchestra/config.local`, revert with `orch config unset`), or use a one-off override for this session only.
 3. If the task arguments start with `--model` / `--effort`, treat them as session-only overrides: pass the same flags to every `orch run` and `orch resume`, and mention them in the notice.
@@ -36,6 +36,7 @@ Reply to the user in their language.
 - Split the work into tasks, each with an objective, owned files, contracts, dependencies, acceptance criteria and validation commands.
 - Define shared contracts (types, API shapes, schemas) before parallel work starts, in a file the workers can read: in the repository if it is part of the design, otherwise in `<state>/contract/`.
 - Run workers in parallel only for independent tasks with non-overlapping file ownership, up to MAX_WORKERS (default 3). One worker suits small or tightly coupled work. Make truly trivial edits yourself when delegating costs more.
+- **MAX_WORKERS is a cap you never exceed on your own**: not with `--force`, not by editing the config, not by starting workers around `orch`. If the plan has more independent tasks than the cap, run them in waves of at most MAX_WORKERS. Only when waves clearly do not fit the work, ask the user with the AskUserQuestion tool before launching anything beyond the cap. State how many concurrent workers you want and why, and what it costs (CPU and memory contention, one worktree with its own build outputs per worker, more tokens). Offer: waves of MAX_WORKERS (recommended); N concurrent for this session; N as the new project default. Apply the answer: for this session prefix every `orch run` with `ORCH_MAX_WORKERS=N` (so `orch` keeps enforcing the approved number); as the project default run `orch config set MAX_WORKERS N`. If the user declines, stay at the cap. Use `--force` only if the user explicitly asks for no limit.
 - Choose where each worker runs:
   - **One task at a time** (a single task, or tasks that depend on each other and run in sequence): run in place, the default. The worker edits the main checkout directly and reuses its build outputs; no worktree is created.
   - **Parallel tasks**: give every parallel task its own worktree with `orch run <TASK> --worktree`. Each worktree builds from scratch and keeps its own build outputs (a Rust `target/` can take several GB), so use worktrees only when tasks really run at the same time.
@@ -54,6 +55,7 @@ Reply to the user in their language.
 
 - `orch run <TASK>` starts Codex detached in the main checkout and prints the workspace, model and effort. It refuses if the checkout has uncommitted changes: commit your own finished work first; if the changes are the user's, ask them (commit or stash them, let the worker build on them with `--allow-dirty`, or use `--worktree`).
 - `orch run <TASK> --worktree` creates `<worktrees>/<TASK>` on branch `wt/<task>` from the base branch instead.
+- If `orch run` exits with 3 (MAX_WORKERS reached), wait for a running worker with `orch wait`; do not retry with `--force`.
 - Tell the user briefly what was launched and where.
 - Wait with `orch wait` (no arguments = all running workers) using the Bash tool with `run_in_background: true`; you are notified when a worker finishes. Do not poll with sleep loops. Use `orch status` and `orch log <TASK>` to check progress.
 - Never run two writers in one checkout. Do not edit files in a worker's checkout while it runs, including the main checkout during an in-place run.
@@ -83,6 +85,6 @@ Finish with what was implemented, the checks you actually ran and their results,
 - Do not overwrite uncommitted user work, rewrite history, force-push, or delete worktrees or branches with unmerged changes.
 - Never merge worker changes without reviewing the diff and validating the integration.
 - Never claim tests passed unless they ran and passed.
-- Do not raise a worker's sandbox to `danger-full-access`, or enable network access, without the user's consent.
+- Do not raise a worker's sandbox to `danger-full-access`, enable network access, or exceed MAX_WORKERS without the user's consent.
 - Process supervision belongs to `orch` (status, wait, stop, resume), not to your memory of what is running.
 - Keep permanent documentation concise; summarize worker results instead of copying logs.

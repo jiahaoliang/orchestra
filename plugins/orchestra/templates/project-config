@@ -12,6 +12,12 @@
 #MODEL=
 #EFFORT=
 
+# Subagent workers of /orchestra:claude: model alias (sonnet | opus | haiku | fable) and
+# effort (low | medium | high | xhigh | max). Defaults: sonnet, xhigh.
+# Prefer `orch config set CLAUDE_MODEL ...` (config.local) for personal choices.
+#CLAUDE_MODEL=sonnet
+#CLAUDE_EFFORT=xhigh
+
 # Codex sandbox: read-only | workspace-write | danger-full-access
 #SANDBOX=workspace-write
 # Allow network access inside the workspace-write sandbox (package installs, downloads).
@@ -25,6 +31,8 @@
 # Command every worker must run and pass before finishing.
 #CHECK_CMD=
 
+# Concurrent workers (Codex or subagent). The orchestrator must ask the user before
+# going above this; it never raises it on its own.
 #MAX_WORKERS=3
 # Per run, GNU timeout syntax (30m, 3h); 0 = none.
 #TIMEOUT=3h

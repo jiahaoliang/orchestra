@@ -72,6 +72,18 @@ check "config get: env wins" '[ "$(ORCH_MODEL=env-model "$ORCH" config get MODEL
 "$ORCH" config unset MODEL >/dev/null
 check "config unset: back to project value" '[ "$("$ORCH" config get MODEL)" = proj-model ]'
 
+# subagent worker settings (read by the /orchestra:claude skill)
+check "config: subagent worker defaults are sonnet / xhigh" '[ "$("$ORCH" config get CLAUDE_MODEL)" = sonnet ] && [ "$("$ORCH" config get CLAUDE_EFFORT)" = xhigh ]'
+out=$("$ORCH" config 2>&1)
+check "config: shows subagent model and effort" 'echo "$out" | grep -q -E "^subagent model: +sonnet" && echo "$out" | grep -q -E "^subagent effort: +xhigh"' "$out"
+"$ORCH" config set claude_effort high >/dev/null
+check "config set: CLAUDE_EFFORT persisted and read back" '[ "$("$ORCH" config get CLAUDE_EFFORT)" = high ] && grep -q "^CLAUDE_EFFORT=high$" .orchestra/config.local'
+"$ORCH" config unset CLAUDE_EFFORT >/dev/null
+check "config unset: CLAUDE_EFFORT back to default" '[ "$("$ORCH" config get CLAUDE_EFFORT)" = xhigh ]'
+out=$(ORCH_CODEX_BIN=/nonexistent/codex "$ORCH" config get CLAUDE_MODEL 2>&1); rc=$?
+check "config get: works without Codex installed" '[ $rc -eq 0 ] && [ "$out" = sonnet ]' "$out"
+check "config get: ORCH_MAX_WORKERS env raises the limit" '[ "$(ORCH_MAX_WORKERS=5 "$ORCH" config get MAX_WORKERS)" = 5 ]'
+
 printf 'BOGUS=1\n' >"$TMP/bad.conf"
 cp .orchestra/config "$TMP/good.conf"
 cp "$TMP/bad.conf" .orchestra/config.local
@@ -133,6 +145,8 @@ check "run: background start returns a pid" '[ $rc -eq 0 ] && contains "$out" "p
 check "status: t2 running" '[ "$(task_state_of t2)" = running ]'
 out=$("$ORCH" run t3 --worktree 2>&1); rc=$?
 check "run: MAX_WORKERS=1 enforced (exit 3)" '[ $rc -eq 3 ] && contains "$out" "MAX_WORKERS=1"' "$out"
+out=$(ORCH_MAX_WORKERS=2 "$ORCH" run t3 --worktree 2>&1); rc=$?
+check "run: ORCH_MAX_WORKERS=2 (user-approved limit) lets a second worker start" '[ $rc -eq 0 ] && contains "$out" "pid:"' "$out"
 out=$(timeout 30 "$ORCH" wait --interval 1 2>&1); rc=$?
 check "wait: returns when t2 finishes" '[ $rc -eq 0 ] && contains "$out" "t2 done exit=0 report=COMPLETED"' "$out"
 out=$("$ORCH" wait 2>&1)
