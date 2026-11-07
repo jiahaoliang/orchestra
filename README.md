@@ -38,9 +38,11 @@ By default workers **follow your Codex config** (`~/.codex/config.toml`, `model`
 ## Install
 
 ```bash
-claude plugin marketplace add /path/to/orchestra     # or a git URL once published
+claude plugin marketplace add jiahaoliang/orchestra
 claude plugin install orchestra@orchestra
 ```
+
+To install from a local checkout instead, use `claude plugin marketplace add /path/to/orchestra`.
 
 Restart Claude Code (or run `/reload-plugins`) to load it. The installed copy is a snapshot: after changing the source, commit, then run `claude plugin marketplace update orchestra && claude plugin update orchestra@orchestra`.
 
