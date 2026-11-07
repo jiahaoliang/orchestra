@@ -27,7 +27,7 @@ Reply to the user in their language. The same settings file serves the Codex var
    - the worker **model** and **effort**, and where they come from (defaults `sonnet` / `xhigh`; `.orchestra/config(.local)`; or this session's flags);
    - the worker cap `MAX_WORKERS` (default 3), which you will not exceed without asking (section 2);
    - that you stay in contact with the workers: they can ask you questions and you can steer them while they work;
-   - leftover worker worktrees, if `git worktree list` shows any besides the main checkout (Claude Code usually puts them under `.claude/worktrees/`): how many, and an offer to remove them; remove only what the user agrees to;
+   - leftover worker worktrees, if `git worktree list` shows any besides the main checkout (Claude Code puts them under `<repo>/.claude/worktrees/agent-<id>`, on branches named `worktree-agent-<id>`): how many, and an offer to remove them; remove only what the user agrees to;
    - how to change the settings: tell you, and you run `orch config set CLAUDE_MODEL <alias>` / `orch config set CLAUDE_EFFORT <level>` (saved for this project in `.orchestra/config.local`, revert with `orch config unset`), or use a one-off change for this session only.
 4. Do not wait for confirmation. Continue; the user can interrupt. Apply a requested change to every worker launched after it, and say whether it is persistent or session-only.
 
@@ -43,7 +43,7 @@ Reply to the user in their language. The same settings file serves the Codex var
 - Run workers in parallel only for independent tasks with non-overlapping file ownership, up to MAX_WORKERS (default 3). One worker suits small or tightly coupled work. Make truly trivial edits yourself when delegating costs more.
 - **MAX_WORKERS is a cap you never exceed on your own.** If the plan has more independent tasks than the cap, run them in waves of at most MAX_WORKERS running at once. Only when waves clearly do not fit the work, ask the user with the AskUserQuestion tool before launching anything beyond the cap. State how many concurrent workers you want and why, and what it costs (CPU and memory contention, one worktree with its own build outputs per worker, more tokens). Offer: waves of MAX_WORKERS (recommended); N concurrent for this session; N as the new project default (`orch config set MAX_WORKERS N`). If the user declines, stay at the cap. Nothing enforces the cap for you here, so count the running workers yourself before every launch.
 - Choose where each worker runs:
-  - **One task at a time** (a single task, or tasks that depend on each other and run in sequence): in place, no `isolation`. The worker edits the main checkout and reuses its build outputs. Before launching, `git status --porcelain` must be clean: commit your own finished work first; if the changes are the user's, ask them (commit or stash them, let the worker build on them, or use a worktree).
+  - **One task at a time** (a single task, or tasks that depend on each other and run in sequence): in place, no `isolation`. The worker edits the main checkout and reuses its build outputs. Before launching, `git status --porcelain` must be clean, ignoring untracked entries under `.claude/worktrees/` (the worker worktrees show up there): commit your own finished work first; if the changes are the user's, ask them (commit or stash them, let the worker build on them, or use a worktree).
   - **Parallel tasks**: every parallel task gets `isolation: "worktree"`. Each worktree builds from scratch and keeps its own build outputs (a Rust `target/` can take several GB), so use worktrees only when tasks really run at the same time.
   - An in-place worker runs alone: never start any other worker while it runs, and never start an in-place worker while others run.
 - Do not stop after planning unless a real blocker needs the user.
@@ -60,7 +60,7 @@ Reply to the user in their language. The same settings file serves the Codex var
 
 - Start a worker with the Agent tool: `subagent_type: "general-purpose"` (or a project-defined worker agent if the user names one), `prompt`, a short `description` that starts with the task ID, `model` and `effort` from the settings, and `isolation: "worktree"` for parallel tasks. Pass `model` and `effort` on every call; this skill is the explicit instruction to set the effort. Never use `subagent_type: "fork"`: a fork inherits your model and ignores both overrides.
 - Start independent tasks together in one message so they run concurrently. Subagents run in the background and report back by notification; if your Agent tool has a `run_in_background` option, set it to true.
-- Keep a short table in your notes: task ID, agent ID from the spawn result, workspace (main checkout, or worktree path and branch from the result or `git worktree list`), state. Address a worker with SendMessage by its agent ID (or the name `ListAgents` shows).
+- Keep a short table in your notes: task ID, agent ID from the spawn result, workspace (main checkout, or worktree path and branch: the spawn result only confirms the start, the path and branch arrive with the completion notification, and `git worktree list` shows them too, marking a running worker's worktree `locked`), state. Address a worker with SendMessage by its agent ID (or the name `ListAgents` shows). Agent IDs are internal: use them in tool calls, but call workers by their task ID when you talk to the user.
 - Tell the user briefly what was launched and where.
 - Do not poll: no sleep loops, no "are you done?" messages. You are notified when a worker finishes. Meanwhile, work that does not touch the workers' files (contracts for the next wave, review checklists, reading docs) is fine.
 
@@ -74,7 +74,7 @@ Reply to the user in their language. The same settings file serves the Codex var
 
 ## 5. Review
 
-- A worker's result is its final report. Verify it yourself instead of trusting it: `git status` and `git diff` in the worker's workspace, read the changed code, check scope and contracts, and run the validation commands there. For worktree workers also check that the main checkout is unchanged; a worker that wrote outside its worktree broke its scope.
+- A worker's result is its final report. Verify it yourself instead of trusting it: `git status` and `git diff` in the worker's workspace, read the changed code, check scope and contracts, and run the validation commands there. For worktree workers also check that the main checkout is unchanged (`git status`, ignoring `.claude/worktrees/`); a worker that wrote outside its worktree broke its scope.
 - For targeted fixes, SendMessage the same worker with the findings. After two rounds, fix small issues yourself or report the blocker.
 
 ## 6. Integrate
@@ -84,7 +84,7 @@ Reply to the user in their language. The same settings file serves the Codex var
   - Worktree: commit in the worktree (`git -C <worktree> add -A && git -C <worktree> commit -m "..."`), then merge into the base branch in dependency order with `git merge --no-ff <branch>` from the main checkout. Check `git status` there first and never overwrite uncommitted user work.
 - Committing and merging locally is part of this workflow. Push only when the user or the project instructions say so.
 - Run repository-level validation on the merged result and fix integration problems (yourself if small, otherwise by messaging a worker or starting a new one).
-- Worktrees cost disk space. Do not delete them on your own; remind the user instead. When worktree tasks are merged, and again in the final report, list the remaining worker worktrees (`git worktree list`, sizes with `du -sh`) and say which are merged and clean. Remove them only with the user's agreement: `git worktree remove <path>` and `git branch -d <branch>` (never `--force` or `-D`). Never remove one with uncommitted or unmerged work. Claude Code already removes the worktree of a worker that made no changes.
+- Worktrees cost disk space. Do not delete them on your own; remind the user instead. When worktree tasks are merged, and again in the final report, list the remaining worker worktrees (`git worktree list`, sizes with `du -sh`) and say which are merged and clean. Remove them only with the user's agreement: `git worktree remove <path>` and `git branch -d <branch>` (never `--force` or `-D`). Never remove one with uncommitted or unmerged work. Claude Code already removes the worktree of a worker that made no changes. If `.claude/worktrees/` is not git-ignored in the project, suggest adding it to `.gitignore`; do not edit `.gitignore` on your own.
 
 ## 7. Report
 
