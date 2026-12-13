@@ -247,6 +247,22 @@ check "cleanup --merged: removes merged, keeps unmerged" '[ $rc -eq 0 ] && [ ! -
 out=$("$ORCH" cleanup i1 --delete-branch 2>&1); rc=$?
 check "cleanup: in-place task leaves the main branch alone" '[ $rc -eq 0 ] && contains "$out" "no worktree to remove" && git show-ref -q refs/heads/main' "$out"
 
+# ------------------------------------------------------------ orchestra-agy plugin
+AGY_PLUGIN=$HERE/../plugins/orchestra-agy
+AGY_ORCH=$AGY_PLUGIN/bin/orch
+check "agy plugin: manifest and skill exist" '[ -f "$AGY_PLUGIN/plugin.json" ] && [ -f "$AGY_PLUGIN/skills/orchestra-codex/SKILL.md" ]'
+check "agy plugin: bin/orch is executable and matches plugins/orchestra/bin/orch" '[ -x "$AGY_ORCH" ] && cmp -s "$ORCH" "$AGY_ORCH"'
+check "agy plugin: templates match plugins/orchestra/templates" 'diff -rq "$HERE/../plugins/orchestra/templates" "$AGY_PLUGIN/templates" >/dev/null'
+R_AGY=$(new_repo agyproj)
+out=$(cd "$R_AGY" && "$AGY_ORCH" config 2>&1); rc=$?
+check "agy plugin: bundled orch config works standalone" '[ $rc -eq 0 ] && contains "$out" "$TMP/agyproj-orch"' "$out"
+p_agy=$(cd "$R_AGY" && "$AGY_ORCH" new a1 2>&1); rc=$?
+check "agy plugin: bundled orch new uses its own templates" '[ $rc -eq 0 ] && [ "$p_agy" = "$TMP/agyproj-orch/prompts/a1.md" ] && grep -q "a1" "$p_agy"' "$p_agy"
+if command -v agy >/dev/null 2>&1; then
+  out=$(agy plugin validate "$AGY_PLUGIN" --strict 2>&1); rc=$?
+  check "agy plugin: agy plugin validate --strict passes" '[ $rc -eq 0 ]' "$out"
+fi
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [ "$FAIL" -eq 0 ]

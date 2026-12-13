@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # orch — orchestra CLI.
-# Runs Codex CLI workers for a Claude Code orchestrator, in the main checkout or in
+# Runs Codex CLI workers for a Claude Code or Antigravity (agy) orchestrator, in the main checkout or in
 # isolated git worktrees: per-project config, model/effort resolution, detached
 # launch, wait, resume, stop, status, disk usage and safe cleanup. See `orch help`.
 # The same config also holds the settings of the /orchestra:claude subagent workers.
@@ -22,7 +22,7 @@ warn() { echo "orch: warning: $*" >&2; }
 
 usage() {
   cat <<'EOF'
-orch — run Codex CLI workers for a Claude Code orchestrator (orchestra)
+orch — run Codex CLI workers for a lead orchestrator (orchestra)
 
 Usage: orch <command> [args]
 

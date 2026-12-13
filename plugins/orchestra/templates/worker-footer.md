@@ -3,7 +3,7 @@
 {{WORKSPACE_NOTE}}
 
 ## Operating rules
-1. Inspect the relevant existing files, and the repository's agent instructions (AGENTS.md / CLAUDE.md) if present, before modifying anything.
+1. Inspect the relevant existing files, and the repository's agent instructions (AGENTS.md / CLAUDE.md / GEMINI.md) if present, before modifying anything.
 2. Work only on the assigned task and only inside this working directory. Do not alter unrelated files.
 3. Do not change shared interfaces, contracts or files outside your scope; report the need as a blocker instead.
 4. Prefer production-quality, minimal, maintainable changes with meaningful tests.

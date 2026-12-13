@@ -1,6 +1,6 @@
 # Codex worker task — {{TASK_ID}}
 
-You are an autonomous implementation worker under Claude Code's coordination.
+You are an autonomous implementation worker under the lead orchestrator's coordination.
 
 ## Objective
 {{OBJECTIVE}}

@@ -1,0 +1,14 @@
+{
+  "name": "orchestra-agy",
+  "displayName": "Orchestra (Antigravity + Codex)",
+  "version": "0.2.0",
+  "description": "Opt-in orchestration mode for Antigravity (agy): Antigravity plans, defines contracts, schedules, reviews and integrates; Codex CLI workers implement scoped tasks in-place or in git worktrees via the bundled orch CLI.",
+  "author": {
+    "name": "gzliangjiahao"
+  },
+  "suggestedPrompts": [
+    "/orchestra-codex Implement a new feature end-to-end with tests",
+    "/orchestra-codex --effort high Refactor the module and verify all checks",
+    "/orchestra-codex Split and parallelize independent tasks across worktrees"
+  ]
+}
