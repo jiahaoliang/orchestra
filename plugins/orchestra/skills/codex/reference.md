@@ -33,6 +33,7 @@ Sources, highest first: `run`/`resume` flags → `ORCH_<KEY>` environment variab
 | `EFFORT` | empty | `model_reasoning_effort`; empty = follow the Codex config |
 | `CLAUDE_MODEL` | `sonnet` | Model alias for the subagent workers of `/orchestra:claude` (`sonnet`, `opus`, `haiku`, `fable`); `orch` itself does not use it |
 | `CLAUDE_EFFORT` | `xhigh` | Effort for those subagent workers (`low`, `medium`, `high`, `xhigh`, `max`); not used by `orch` itself |
+| `AGY_MODEL` | `inherit` | Model tier for Antigravity subagent workers of `/orchestra-agy` (`inherit`, `pro`, `flash`, `flash_lite`); `orch` itself does not use it |
 | `SANDBOX` | `workspace-write` | `read-only`, `workspace-write` or `danger-full-access` |
 | `NETWORK` | `false` | Network access in the workspace-write sandbox |
 | `WRITABLE_DIRS` | empty | Extra writable roots, space-separated (`~` and repo-relative allowed) |

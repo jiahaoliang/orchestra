@@ -18,6 +18,11 @@
 #CLAUDE_MODEL=sonnet
 #CLAUDE_EFFORT=xhigh
 
+# Subagent workers of /orchestra-agy: model tier (inherit | pro | flash | flash_lite).
+# Default: inherit (uses the orchestrator's model).
+# Prefer `orch config set AGY_MODEL ...` (config.local) for personal choices.
+#AGY_MODEL=inherit
+
 # Codex sandbox: read-only | workspace-write | danger-full-access
 #SANDBOX=workspace-write
 # Allow network access inside the workspace-write sandbox (package installs, downloads).

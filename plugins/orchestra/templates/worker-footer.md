@@ -25,14 +25,14 @@
 
 **Status:** COMPLETED | BLOCKED | FAILED
 
-**Summary:** What you implemented and why.
+**Summary:** <= 5 sentences: what you implemented and why.
 
-**Files changed:** Paths.
+**Files changed:** Paths only (one per line or comma-separated).
 
-**Validation:** Exact commands with pass/fail results; skipped checks and why.
+**Validation:** Exact commands with pass/fail and key counts; skipped checks and why.
 
 **Decisions and assumptions:** Interpretations you made.
 
 **Remaining issues:** Blockers, integration needs, known limitations.
 
-Keep the report concise: no full source files or long build logs.
+Keep the report concise (<= 25 lines): no source snippets, full diffs, or verbose build/test logs.

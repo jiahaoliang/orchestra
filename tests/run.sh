@@ -84,6 +84,17 @@ out=$(ORCH_CODEX_BIN=/nonexistent/codex "$ORCH" config get CLAUDE_MODEL 2>&1); r
 check "config get: works without Codex installed" '[ $rc -eq 0 ] && [ "$out" = sonnet ]' "$out"
 check "config get: ORCH_MAX_WORKERS env raises the limit" '[ "$(ORCH_MAX_WORKERS=5 "$ORCH" config get MAX_WORKERS)" = 5 ]'
 
+# Antigravity subagent worker settings (read by the /orchestra-agy skill)
+check "config: agy worker default is inherit" '[ "$("$ORCH" config get AGY_MODEL)" = inherit ]'
+out=$("$ORCH" config 2>&1)
+check "config: shows agy model" 'echo "$out" | grep -q -E "^agy model: +inherit"' "$out"
+"$ORCH" config set agy_model pro >/dev/null
+check "config set: AGY_MODEL persisted and read back" '[ "$("$ORCH" config get AGY_MODEL)" = pro ] && grep -q "^AGY_MODEL=pro$" .orchestra/config.local'
+"$ORCH" config unset AGY_MODEL >/dev/null
+check "config unset: AGY_MODEL back to default" '[ "$("$ORCH" config get AGY_MODEL)" = inherit ]'
+out=$(ORCH_CODEX_BIN=/nonexistent/codex "$ORCH" config get AGY_MODEL 2>&1); rc=$?
+check "config get: AGY_MODEL works without Codex installed" '[ $rc -eq 0 ] && [ "$out" = inherit ]' "$out"
+
 printf 'BOGUS=1\n' >"$TMP/bad.conf"
 cp .orchestra/config "$TMP/good.conf"
 cp "$TMP/bad.conf" .orchestra/config.local
@@ -140,7 +151,7 @@ check "resume: resume1 dir with prompt + reminder" 'grep -q "add tests" "$L/resu
 # ------------------------------------------------------------ background, MAX_WORKERS, wait
 write_prompt "$TMP/proj-orch/prompts/t2.md"
 write_prompt "$TMP/proj-orch/prompts/t3.md"
-out=$(FAKE_CODEX_SLEEP=3 FAKE_THREAD_ID=22222222-0000-0000-0000-000000000000 "$ORCH" run t2 --worktree 2>&1); rc=$?
+out=$(FAKE_CODEX_SLEEP=8 FAKE_THREAD_ID=22222222-0000-0000-0000-000000000000 "$ORCH" run t2 --worktree 2>&1); rc=$?
 check "run: background start returns a pid" '[ $rc -eq 0 ] && contains "$out" "pid:"' "$out"
 check "status: t2 running" '[ "$(task_state_of t2)" = running ]'
 out=$("$ORCH" run t3 --worktree 2>&1); rc=$?
@@ -250,7 +261,7 @@ check "cleanup: in-place task leaves the main branch alone" '[ $rc -eq 0 ] && co
 # ------------------------------------------------------------ orchestra-agy plugin
 AGY_PLUGIN=$HERE/../plugins/orchestra-agy
 AGY_ORCH=$AGY_PLUGIN/bin/orch
-check "agy plugin: manifest and skill exist" '[ -f "$AGY_PLUGIN/plugin.json" ] && [ -f "$AGY_PLUGIN/skills/orchestra-codex/SKILL.md" ]'
+check "agy plugin: manifest and skills exist" '[ -f "$AGY_PLUGIN/plugin.json" ] && [ -f "$AGY_PLUGIN/skills/orchestra-codex/SKILL.md" ] && [ -f "$AGY_PLUGIN/skills/orchestra-agy/SKILL.md" ] && [ -f "$AGY_PLUGIN/skills/orchestra-agy/worker-prompt.md" ]'
 check "agy plugin: bin/orch is executable and matches plugins/orchestra/bin/orch" '[ -x "$AGY_ORCH" ] && cmp -s "$ORCH" "$AGY_ORCH"'
 check "agy plugin: templates match plugins/orchestra/templates" 'diff -rq "$HERE/../plugins/orchestra/templates" "$AGY_PLUGIN/templates" >/dev/null'
 R_AGY=$(new_repo agyproj)

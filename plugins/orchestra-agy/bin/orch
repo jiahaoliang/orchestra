@@ -3,7 +3,7 @@
 # Runs Codex CLI workers for a Claude Code or Antigravity (agy) orchestrator, in the main checkout or in
 # isolated git worktrees: per-project config, model/effort resolution, detached
 # launch, wait, resume, stop, status, disk usage and safe cleanup. See `orch help`.
-# The same config also holds the settings of the /orchestra:claude subagent workers.
+# The same config also holds the settings of /orchestra:claude and /orchestra-agy subagent workers.
 set -uo pipefail
 shopt -u patsub_replacement 2>/dev/null || true
 
@@ -15,7 +15,7 @@ CODEX_BIN=${ORCH_CODEX_BIN:-codex}
 CODEX_HOME_DIR=${CODEX_HOME:-$HOME/.codex}
 PROJECT_DIR_NAME=.orchestra
 
-CONFIG_KEYS="WORKSPACE MODEL EFFORT CLAUDE_MODEL CLAUDE_EFFORT SANDBOX NETWORK WRITABLE_DIRS GIT_DIR_WRITABLE CHECK_CMD MAX_WORKERS TIMEOUT BASE BRANCH_PREFIX STATE_DIR WORKTREE_ROOT"
+CONFIG_KEYS="WORKSPACE MODEL EFFORT CLAUDE_MODEL CLAUDE_EFFORT AGY_MODEL SANDBOX NETWORK WRITABLE_DIRS GIT_DIR_WRITABLE CHECK_CMD MAX_WORKERS TIMEOUT BASE BRANCH_PREFIX STATE_DIR WORKTREE_ROOT"
 
 die() { echo "orch: $*" >&2; exit 2; }
 warn() { echo "orch: warning: $*" >&2; }
@@ -73,6 +73,8 @@ Settings precedence: run/resume flags > ORCH_<KEY> environment > .orchestra/conf
 ($CODEX_HOME/config.toml), i.e. orch passes no override and Codex decides.
 CLAUDE_MODEL (default sonnet) / CLAUDE_EFFORT (default xhigh) are read by the
 /orchestra:claude skill for its subagent workers; orch itself does not use them.
+AGY_MODEL (default inherit) is read by the /orchestra-agy skill for Antigravity
+subagent workers; orch itself does not use it.
 EOF
 }
 
@@ -156,6 +158,7 @@ load_config() {
   setcfg EFFORT "" default
   setcfg CLAUDE_MODEL sonnet default
   setcfg CLAUDE_EFFORT xhigh default
+  setcfg AGY_MODEL inherit default
   setcfg SANDBOX workspace-write default
   setcfg NETWORK false default
   setcfg WRITABLE_DIRS "" default
@@ -288,6 +291,11 @@ task_state() { # -> running|done|failed|timeout|stopped|interrupted|new|unknown
   d=$(task_log "$1")
   [ -d "$d" ] || { echo unknown; return; }
   # exit_code is removed before every start, so its presence means the latest run ended.
+  if [ ! -f "$d/exit_code" ] && task_running "$1"; then
+    echo running
+    return
+  fi
+  # Re-check exit_code after task_running: the supervisor writes exit_code right before exiting.
   if [ -f "$d/exit_code" ]; then
     code=$(cat "$d/exit_code")
     if [ -f "$d/stopped" ]; then echo stopped
@@ -296,7 +304,6 @@ task_state() { # -> running|done|failed|timeout|stopped|interrupted|new|unknown
     else echo failed; fi
     return
   fi
-  if task_running "$1"; then echo running; return; fi
   if [ -f "$d/pid" ] || [ -f "$d/events.jsonl" ]; then echo interrupted; return; fi
   echo new
 }
@@ -365,6 +372,7 @@ cmd_config() {
   printf '%-16s %-24s [%s]\n' "reasoning:" "$DESC_VALUE" "$DESC_SOURCE"
   printf '%-16s %-24s [%s]\n' "subagent model:" "$(cfg CLAUDE_MODEL)" "$(src CLAUDE_MODEL) — /orchestra:claude workers"
   printf '%-16s %-24s [%s]\n' "subagent effort:" "$(cfg CLAUDE_EFFORT)" "$(src CLAUDE_EFFORT) — /orchestra:claude workers"
+  printf '%-16s %-24s [%s]\n' "agy model:" "$(cfg AGY_MODEL)" "$(src AGY_MODEL) — /orchestra-agy workers"
   if truthy "$(cfg NETWORK)"; then net="network on"; else net="network off"; fi
   printf '%-16s %s\n' "sandbox:" "$(cfg SANDBOX), $net"
   roots=$(writable_roots | tr '\n' ' ')
@@ -401,6 +409,7 @@ cmd_config() {
   echo "  (stored in $PROJECT_DIR_NAME/config.local; 'orch config unset MODEL' follows the Codex config again)"
   echo "One-off: orch run|resume <TASK> --model <name> --effort <level>"
   echo "Subagent workers (/orchestra:claude): orch config set CLAUDE_MODEL <alias> | CLAUDE_EFFORT <level>"
+  echo "Antigravity subagents (/orchestra-agy): orch config set AGY_MODEL <inherit|pro|flash|flash_lite>"
   [ -n "$cpath" ] || { warn "Codex CLI not found on PATH"; return 1; }
   command -v setsid >/dev/null || warn "setsid not found; workers are started with nohup only"
   command -v timeout >/dev/null || warn "timeout not found; TIMEOUT is not enforced"
@@ -489,7 +498,7 @@ compose_footer() { # mode workspace branch -> footer text with substitutions
 start_worker() { # task mode outdir foreground
   local task=$1 mode=$2 out=$3 fg=$4 d pid i
   d=$(task_log "$task")
-  rm -f "$d/exit_code" "$d/stopped" "$d/pid" "$d/child.pid"
+  rm -f "$d/exit_code" "$d/exit_code.tmp" "$d/stopped" "$d/pid" "$d/child.pid"
   if [ "$fg" = 1 ]; then
     exec_worker "$task" "$mode" "$out"
     return $?
@@ -741,7 +750,7 @@ exec_worker() { # task mode out
 
   echo "$(now_iso) start mode=$mode out=$out" >>"$d/runner.log"
   trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null' TERM INT
-  cd "$wt" || { echo 97 >"$d/exit_code"; exit 97; }
+  cd "$wt" || { printf '%s\n' 97 >"$d/exit_code.tmp" && mv -f "$d/exit_code.tmp" "$d/exit_code"; exit 97; }
   if [ "$mode" = run ]; then
     ${tmo[@]+"${tmo[@]}"} "$CODEX_BIN" exec "${args[@]}" -C "$wt" --json -o "$out/report.md" - \
       <"$out/prompt.md" >"$out/events.jsonl" 2>"$out/stderr.log" &
@@ -761,7 +770,7 @@ exec_worker() { # task mode out
     cp "$out/report.md" "$d/report.md"
   fi
   echo "$(now_iso) exit=$code" >>"$d/runner.log"
-  echo "$code" >"$d/exit_code"
+  printf '%s\n' "$code" >"$d/exit_code.tmp" && mv -f "$d/exit_code.tmp" "$d/exit_code"
   return "$code"
 }
 

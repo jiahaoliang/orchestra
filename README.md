@@ -1,6 +1,6 @@
 # orchestra
 
-A plugin for an opt-in orchestration mode, supporting **Claude Code** (`plugins/orchestra/`) and **Antigravity (`agy`)** (`plugins/orchestra-agy/`). The orchestrator conducts: it interprets requirements, designs contracts, schedules work, reviews diffs and integrates. Workers play: they implement scoped tasks. The workers are either **Codex CLI** processes (`/orchestra:codex` in Claude Code, `/orchestra-codex` in Antigravity) or Claude **subagents** (`/orchestra:claude` in Claude Code).
+A plugin for an opt-in orchestration mode, supporting **Claude Code** (`plugins/orchestra/`) and **Antigravity (`agy`)** (`plugins/orchestra-agy/`). The orchestrator conducts: it interprets requirements, designs contracts, schedules work, reviews diffs and integrates. Workers play: they implement scoped tasks. The workers are **Codex CLI** processes (`/orchestra:codex` in Claude Code, `/orchestra-codex` in Antigravity), Claude **subagents** (`/orchestra:claude` in Claude Code), or Antigravity **subagents** (`/orchestra-agy` in Antigravity).
 
 Nothing happens unless you ask for it. The skills are user-invoked only (`disable-model-invocation: true`), so the orchestrator never enters this mode on its own:
 
@@ -15,30 +15,35 @@ Nothing happens unless you ask for it. The skills are user-invoked only (`disabl
 # Antigravity (agy)
 /orchestra-codex <development task>
 /orchestra-codex --model gpt-x --effort high <development task>
+
+/orchestra-agy <development task(s)>
+/orchestra-agy --model pro <development task(s)>
 ```
 
 ## What you get
 
 - **`codex` skill** (`/orchestra:codex` in Claude Code) & **`orchestra-codex` skill** (`/orchestra-codex` in Antigravity `agy`): the orchestrator playbook (understand → plan and define contracts → write worker prompts → launch and monitor → review → integrate → report), with safety rules learned in practice. Workers are Codex CLI processes.
 - **`claude` skill** (`/orchestra:claude` in Claude Code): the same playbook with Claude subagents as workers (Agent tool, `isolation: "worktree"` for parallel tasks). Workers default to Sonnet at xhigh effort, and the lead stays in contact with them while they work.
-- **`orch` CLI** (`bin/orch`, bash): process supervision that a prompt cannot provide. The orchestrator calls it by path; it is not put on your PATH. The `claude` skill uses it only to read the shared settings (`orch config get`).
+- **`orchestra-agy` skill** (`/orchestra-agy` in Antigravity `agy`): the same playbook with native Antigravity subagents as workers (`invoke_subagent` with `Workspace: "inherit" | "share" | "branch"`, and private 1:1 `send_message` steering). Unlike `/swarm` (which uses a shared public message board for one joint goal), `/orchestra-agy` uses a star topology with no shared board—making it ideal for coordinating **multiple independent or completely unrelated requirements** concurrently as well as decomposing a single task.
+- **`orch` CLI** (`bin/orch`, bash): process supervision that a prompt cannot provide. The orchestrator calls it by path; it is not put on your PATH. The `claude` and `orchestra-agy` skills use it only to read/update shared settings (`orch config get/set/unset`).
   - Composes each worker prompt: the task, then the project rules, then the standard worker rules and report format.
   - Detached launch, `wait`, `status`, `log`, `report`, `resume`, `--continue` after interruptions, `stop`.
   - Concurrency limit, timeout, disk usage of worktrees, and a `cleanup` that refuses uncommitted or unmerged work.
-- **Templates**: worker task, standard worker footer (operating rules + completion report), continue prompt, project config.
+- **Thin-orchestrator design**: all four orchestrator skills keep the lead's context minimal to avoid compaction—the lead focuses on requirements, task decomposition, scheduling, and git integration, while delegating deep codebase analysis, full diff review (via independent read-only reviewers), and repo-wide validation to workers.
+- **Templates**: worker task, standard worker footer (operating rules + concise completion report), continue prompt, project config.
 
 ## Codex or subagent workers
 
-| | `/orchestra:codex` / `/orchestra-codex` | `/orchestra:claude` |
-|---|---|---|
-| Orchestrator | Claude Code (`/orchestra:codex`) or Antigravity `agy` (`/orchestra-codex`) | Claude Code |
-| Worker | Codex CLI process started by `orch` | Claude subagent started with the Agent tool |
-| Default model | follows `~/.codex/config.toml` | `sonnet` at `xhigh` effort (`CLAUDE_MODEL`, `CLAUDE_EFFORT`) |
-| Talking to a worker | follow-up prompts between runs (`orch resume`) | `SendMessage` at any time: workers ask the lead questions, the lead steers them, a finished worker resumes with its context |
-| Parallel worktrees | `orch run --worktree` | Agent `isolation: "worktree"` |
-| Commits | impossible (sandbox keeps `.git` read-only) | forbidden by the worker rules, checked through the diff |
-| Supervision | `orch status/wait/stop/resume`, timeout | harness notifications, `ListAgents`, `TaskStop` |
-| Worktree cleanup | `orch worktrees`, `orch cleanup` | `git worktree list`, `git worktree remove` |
+| | `/orchestra:codex` / `/orchestra-codex` | `/orchestra:claude` | `/orchestra-agy` |
+|---|---|---|---|
+| Orchestrator | Claude Code or Antigravity `agy` | Claude Code | Antigravity `agy` |
+| Worker | Codex CLI process started by `orch` | Claude subagent (`Agent` tool) | Antigravity subagent (`invoke_subagent`) |
+| Default model | follows `~/.codex/config.toml` | `sonnet` at `xhigh` effort (`CLAUDE_MODEL`, `CLAUDE_EFFORT`) | `inherit` (`AGY_MODEL`: `inherit` \| `pro` \| `flash` \| `flash_lite`) |
+| Talking to a worker | follow-up prompts between runs (`orch resume`) | `SendMessage` at any time (1:1 steering & resume) | `send_message` at any time (1:1 star topology, no shared board) |
+| Parallel isolation | `orch run --worktree` | Agent `isolation: "worktree"` | `Workspace: "share"` (or `"branch"`) |
+| Commits | impossible (sandbox keeps `.git` read-only) | forbidden by the worker rules, checked through the diff | forbidden by the worker rules, checked through the diff |
+| Supervision | `orch status/wait/stop/resume`, timeout | harness notifications, `ListAgents`, `TaskStop` | reactive wakeup, `manage_subagents` |
+| Cleanup | `orch worktrees`, `orch cleanup` | `git worktree list`, `git worktree remove` | `manage_subagents` `kill` (only after integration & user consent) |
 
 Both modes follow the same rules for concurrency: at most `MAX_WORKERS` (default 3) workers run at once, and the lead never exceeds it on its own. If a plan needs more, the lead asks you, and applies your answer for the session (`ORCH_MAX_WORKERS=<n>`) or as the project default (`orch config set MAX_WORKERS <n>`).
 
@@ -49,7 +54,14 @@ Both modes follow the same rules for concurrency: at most `MAX_WORKERS` (default
 
 Worktrees are never deleted behind your back. Claude reports them, with their sizes, at the start of a session and in its final report, and removes them only when you agree. Two commands help: `orch worktrees` lists them with size and merge state, and `orch cleanup --merged --delete-branch` removes those that are merged and clean.
 
-## Subagent model and effort
+## Antigravity subagent model (`/orchestra-agy`)
+
+`/orchestra-agy` workers use `AGY_MODEL` (default `inherit`, meaning the orchestrator's model). Accepted values are the tiers `invoke_subagent` takes: `inherit`, `pro`, `flash`, `flash_lite`. To change it:
+
+- per project: `orch config set AGY_MODEL <tier>` (written to `.orchestra/config.local`; `orch config unset AGY_MODEL` reverts), or just tell Antigravity;
+- for one session: `/orchestra-agy --model <tier> ...`.
+
+## Subagent model and effort (`/orchestra:claude`)
 
 `/orchestra:claude` workers use `CLAUDE_MODEL` (default `sonnet`) and `CLAUDE_EFFORT` (default `xhigh`). Accepted values are the ones the Agent tool takes: model `sonnet`, `opus`, `haiku`, `fable`; effort `low`, `medium`, `high`, `xhigh`, `max`. At the start of every session Claude tells you what the workers will use. To change them:
 
@@ -92,9 +104,9 @@ Or install directly from the GitHub subfolder:
 agy plugin install https://github.com/jiahaoliang/orchestra/tree/main/plugins/orchestra-agy
 ```
 
-Invoke with `/orchestra-codex <development task>` in `agy`. Note: Antigravity's terminal sandbox blocks network access and paths outside the workspace by default, so `orch` commands that access `~/.codex`, sibling `<repo>-orch` / `<repo>-wt` directories, or launch `codex exec` (Codex API) may require approving `BypassSandbox: true` in `run_command` (or configuring `STATE_DIR` / `WORKTREE_ROOT` inside the repository).
+Invoke with `/orchestra-codex <development task>` (Codex workers) or `/orchestra-agy <development task(s)>` (Antigravity subagent workers) in `agy`. Note: for `/orchestra-codex`, Antigravity's terminal sandbox blocks network access and paths outside the workspace by default, so `orch` commands that access `~/.codex`, sibling `<repo>-orch` / `<repo>-wt` directories, or launch `codex exec` (Codex API) may require approving `BypassSandbox: true` in `run_command` (or configuring `STATE_DIR` / `WORKTREE_ROOT` inside the repository). `/orchestra-agy` needs no Codex CLI.
 
-Requirements: bash and git. `/orchestra:codex` and `/orchestra-codex` also need a Codex CLI with `codex exec --json` and `codex exec resume` (tested with codex-cli 0.166.0 on Linux; `setsid` and GNU `timeout` are optional). `/orchestra:claude` needs no Codex.
+Requirements: bash and git. `/orchestra:codex` and `/orchestra-codex` also need a Codex CLI with `codex exec --json` and `codex exec resume` (tested with codex-cli 0.166.0 on Linux; `setsid` and GNU `timeout` are optional). `/orchestra:claude` and `/orchestra-agy` need no Codex.
 
 ## Project setup (optional)
 
@@ -107,7 +119,7 @@ Personal overrides such as the model go in `.orchestra/config.local`, which is u
 
 Worker prompts and logs live outside the repository in `<repo-parent>/<repo>-orch/`, and worktrees in `<repo-parent>/<repo>-wt/`. Both locations are configurable.
 
-Run `orch help` for the full command list. Settings, file layout and troubleshooting are documented in [skills/codex/reference.md](plugins/orchestra/skills/codex/reference.md) (and [skills/orchestra-codex/reference.md](plugins/orchestra-agy/skills/orchestra-codex/reference.md) for Antigravity); the subagent worker prompt template is [skills/claude/worker-prompt.md](plugins/orchestra/skills/claude/worker-prompt.md).
+Run `orch help` for the full command list. Settings, file layout and troubleshooting are documented in [skills/codex/reference.md](plugins/orchestra/skills/codex/reference.md) (and [skills/orchestra-codex/reference.md](plugins/orchestra-agy/skills/orchestra-codex/reference.md) for Antigravity); the subagent worker prompt templates are [skills/claude/worker-prompt.md](plugins/orchestra/skills/claude/worker-prompt.md) and [skills/orchestra-agy/worker-prompt.md](plugins/orchestra-agy/skills/orchestra-agy/worker-prompt.md).
 
 ## Development
 
