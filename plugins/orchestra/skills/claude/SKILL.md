@@ -35,6 +35,7 @@ Tools: `Agent` (start workers), `SendMessage` (1:1 steering & resume), `TaskStop
 
 - Spawn `Agent` (`subagent_type: "general-purpose"`, never `"fork"`, `run_in_background: true`, `model`, `effort`, and `isolation: "worktree"` for parallel tasks) together in one message. Keep a short `Task ID -> agentId -> workspace -> state` table; address the user by Task ID only.
 - **No polling**: wait for notifications. Answer worker `SendMessage` questions promptly; steer running workers 1:1; resume finished workers via `SendMessage` for review fixes (max 2 rounds). Cancel with `TaskStop`. Never edit an active worker checkout.
+- **Stall check & recovery**: if a worker is silent for >5m, check `ListAgents` and send a brief `SendMessage` probe; if genuinely hung, inspect/preserve any worktree changes before `TaskStop` and relaunch at most once (escalate `[Task ID]` to user if repeated).
 
 ## 4. Review (Delegated)
 

@@ -41,6 +41,8 @@
 #MAX_WORKERS=3
 # Per run, GNU timeout syntax (30m, 3h); 0 = none.
 #TIMEOUT=3h
+# Stall detection: flag/wake if a running worker has no log/event output for this long (0 = off).
+#IDLE_TIMEOUT=5m
 # Base for new worker branches. Empty = the main worktree's current branch.
 #BASE=
 #BRANCH_PREFIX=wt/

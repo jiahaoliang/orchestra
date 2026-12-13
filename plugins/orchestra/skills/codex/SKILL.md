@@ -35,6 +35,7 @@ CLI: `${CLAUDE_PLUGIN_ROOT}/bin/orch` (called `orch` below; if unexpanded, `../.
 
 - `orch run <TASK>` (or `--worktree`); handle exit `3` (`MAX_WORKERS` → `orch wait`) and exit `4` (dirty tree → ask user: commit/stash, `--allow-dirty`, or `--worktree`). Briefly report what launched.
 - Wait with `orch wait` via `Bash` with `run_in_background: true` (no sleep loops). Rely on `orch status` and `orch report <TASK>` — **do NOT routinely pull `orch log`** unless diagnosing a stall or failure.
+- **Stall check & recovery (`IDLE_TIMEOUT`, default `5m`)**: if `orch wait` reports `stalled`, run `orch log <TASK> -n 3` first. If running a legitimate slow build/test, extend with `orch wait <TASK> --idle-timeout 10m` (do not kill). If genuinely hung (interactive prompt, retry loop, dead wait), run `orch stop <TASK>` then `orch resume <TASK> --continue` (or targeted `--prompt`), max 2 auto-recoveries before stopping and escalating `[Task ID]` + last stderr to the user.
 - Never edit a worker's active checkout while it runs. On `interrupted`, run `orch resume <TASK> --continue`. Cancel with `orch stop <TASK>`.
 
 ## 4. Review (Delegated)

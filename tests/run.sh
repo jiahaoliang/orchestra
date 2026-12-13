@@ -95,6 +95,13 @@ check "config unset: AGY_MODEL back to default" '[ "$("$ORCH" config get AGY_MOD
 out=$(ORCH_CODEX_BIN=/nonexistent/codex "$ORCH" config get AGY_MODEL 2>&1); rc=$?
 check "config get: AGY_MODEL works without Codex installed" '[ $rc -eq 0 ] && [ "$out" = inherit ]' "$out"
 
+# IDLE_TIMEOUT settings
+check "config: IDLE_TIMEOUT defaults to 5m" '[ "$("$ORCH" config get IDLE_TIMEOUT)" = 5m ]'
+out=$("$ORCH" config 2>&1)
+check "config: shows idle timeout" 'contains "$out" "idle: 5m"' "$out"
+out=$(ORCH_IDLE_TIMEOUT=bogus "$ORCH" config 2>&1); rc=$?
+check "config: invalid IDLE_TIMEOUT rejected" '[ $rc -eq 2 ] && contains "$out" "IDLE_TIMEOUT"' "$out"
+
 printf 'BOGUS=1\n' >"$TMP/bad.conf"
 cp .orchestra/config "$TMP/good.conf"
 cp "$TMP/bad.conf" .orchestra/config.local
@@ -257,6 +264,22 @@ out=$("$ORCH" cleanup --merged --delete-branch 2>&1); rc=$?
 check "cleanup --merged: removes merged, keeps unmerged" '[ $rc -eq 0 ] && [ ! -d "$TMP/inpl-wt/w1" ] && ! git show-ref -q refs/heads/wt/w1 && [ -d "$TMP/inpl-wt/w2" ] && contains "$out" "kept w2"' "$out"
 out=$("$ORCH" cleanup i1 --delete-branch 2>&1); rc=$?
 check "cleanup: in-place task leaves the main branch alone" '[ $rc -eq 0 ] && contains "$out" "no worktree to remove" && git show-ref -q refs/heads/main' "$out"
+
+# ------------------------------------------------------------ stall detection + recovery
+write_prompt "$P3/t_stall.md"
+FAKE_CODEX_SLEEP=30 FAKE_THREAD_ID=77777777-0000-0000-0000-000000000000 "$ORCH" run t_stall --worktree >/dev/null 2>&1
+LS=$TMP/inpl-orch/logs/t_stall
+for i in $(seq 1 25); do [ -s "$LS/events.jsonl" ] && break; sleep 0.2; done
+sleep 2
+out=$(timeout 15 "$ORCH" wait t_stall --interval 1 --idle-timeout 2 2>&1); rc=$?
+check "wait --idle-timeout: wakes with stalled warning" '[ $rc -eq 0 ] && contains "$out" "t_stall stalled idle="' "$out"
+out=$(ORCH_IDLE_TIMEOUT=0 "$ORCH" status t_stall 2>&1)
+check "wait --idle-timeout: leaves stalled worker alive" 'echo "$out" | grep -q -E "^t_stall +running "' "$out"
+out=$(ORCH_IDLE_TIMEOUT=2 "$ORCH" status t_stall 2>&1)
+check "status: flags stalled worker when idle >= IDLE_TIMEOUT" 'echo "$out" | grep -q -E "^t_stall +stalled "' "$out"
+"$ORCH" stop t_stall >/dev/null 2>&1
+"$ORCH" resume t_stall --continue --foreground >/dev/null 2>&1
+check "stall recovery: stop + resume --continue finishes cleanly" '[ "$(task_state_of t_stall)" = done ]'
 
 # ------------------------------------------------------------ orchestra-agy plugin
 AGY_PLUGIN=$HERE/../plugins/orchestra-agy

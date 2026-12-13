@@ -10,7 +10,7 @@
 | `orch new TASK` | Create `<state>/prompts/TASK.md` from the worker template |
 | `orch run TASK [--worktree\|--in-place] [--allow-dirty] [--prompt F] [--branch B] [--base REF] [--model M] [--effort E] [--foreground] [--force] [--new-session]` | Compose the prompt and start Codex detached, in the main checkout (default) or in a new worktree |
 | `orch resume TASK (--prompt F \| --continue) [--model M] [--effort E] [--foreground]` | Follow-up turn in the worker's Codex session |
-| `orch wait [TASK...] [--interval S]` | Exit when any listed worker (default: all running) stops running |
+| `orch wait [TASK...] [--interval S] [--idle-timeout DUR]` | Exit when any listed worker (default: all running) stops running or has no output for `IDLE_TIMEOUT` (default `5m`) |
 | `orch status [TASK...] [--all]` | State, exit code, elapsed time, branch, report status, actual model/effort |
 | `orch log TASK [-n N]` | Last agent messages, commands and stderr of the current run |
 | `orch report TASK` | The worker's final report |
@@ -20,7 +20,7 @@
 
 Exit codes: 2 usage or configuration error (including an in-place/parallel conflict), 3 MAX_WORKERS reached, 4 refused for safety (dirty main checkout for an in-place run, or cleanup of uncommitted/unmerged work); `run --foreground` and `resume --foreground` return Codex's exit code.
 
-Worker states: `running`, `done` (exit 0), `failed`, `timeout` (exit 124), `stopped`, `interrupted` (process died without writing an exit code), `new`. A `done` worker can still report `BLOCKED` or `FAILED`; check the REPORT column.
+Worker states: `running`, `stalled` (alive but no output for `IDLE_TIMEOUT` in `orch status` / `orch wait`), `done` (exit 0), `failed`, `timeout` (exit 124), `stopped`, `interrupted` (process died without writing an exit code), `new`. A `done` worker can still report `BLOCKED` or `FAILED`; check the REPORT column.
 
 ## Settings
 
@@ -41,6 +41,7 @@ Sources, highest first: `run`/`resume` flags → `ORCH_<KEY>` environment variab
 | `CHECK_CMD` | empty | Command every worker must run and pass before finishing |
 | `MAX_WORKERS` | `3` | Concurrent worker limit enforced by `orch run`; the orchestrator asks the user before exceeding it (see below) |
 | `TIMEOUT` | `3h` | Per run, GNU `timeout` syntax; `0` = none |
+| `IDLE_TIMEOUT` | `5m` | Wake/flag a running worker if no log/event output occurs for this long (`0` = off) |
 | `BASE` | current branch | Base for new worker branches |
 | `BRANCH_PREFIX` | `wt/` | Worker branch = prefix + lowercased task id |
 | `STATE_DIR` | `<repo-parent>/<repo>-orch` | Prompts, contracts, logs |

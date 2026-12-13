@@ -15,7 +15,7 @@ CODEX_BIN=${ORCH_CODEX_BIN:-codex}
 CODEX_HOME_DIR=${CODEX_HOME:-$HOME/.codex}
 PROJECT_DIR_NAME=.orchestra
 
-CONFIG_KEYS="WORKSPACE MODEL EFFORT CLAUDE_MODEL CLAUDE_EFFORT AGY_MODEL SANDBOX NETWORK WRITABLE_DIRS GIT_DIR_WRITABLE CHECK_CMD MAX_WORKERS TIMEOUT BASE BRANCH_PREFIX STATE_DIR WORKTREE_ROOT"
+CONFIG_KEYS="WORKSPACE MODEL EFFORT CLAUDE_MODEL CLAUDE_EFFORT AGY_MODEL SANDBOX NETWORK WRITABLE_DIRS GIT_DIR_WRITABLE CHECK_CMD MAX_WORKERS TIMEOUT IDLE_TIMEOUT BASE BRANCH_PREFIX STATE_DIR WORKTREE_ROOT"
 
 die() { echo "orch: $*" >&2; exit 2; }
 warn() { echo "orch: warning: $*" >&2; }
@@ -51,9 +51,10 @@ Workers
   resume <TASK> (--prompt FILE | --continue) [--model M] [--effort E] [--foreground]
                              Send a follow-up to the worker's Codex session;
                              --continue = "you were interrupted, finish the task"
-  wait [TASK...] [--interval S]
+  wait [TASK...] [--interval S] [--idle-timeout DUR]
                              Block until any listed (default: all running) worker
-                             stops running; prints its state. Run it in the background.
+                             stops running or has no output for IDLE_TIMEOUT (default 5m).
+                             Prints its state. Run it in the background.
   status [TASK...] [--all]   Show worker states (default: running, interrupted, finished
                              in place within 24 h, or with an existing worktree)
   log <TASK> [-n N]          Recent agent messages and commands of the current run
@@ -121,6 +122,29 @@ proc_alive() { # pid -> 0 if a orch/codex/timeout process with that pid exists
 
 now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
+duration_to_secs() { # ""|0|none -> 0, <N>[s|m|h|d] -> seconds
+  local v n unit
+  v=$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')
+  case "$v" in "" | 0 | none) echo 0; return 0 ;; esac
+  [[ "$v" =~ ^([0-9]+)([smhd]?)$ ]] || return 1
+  n=$((10#${BASH_REMATCH[1]}))
+  unit=${BASH_REMATCH[2]}
+  case "$unit" in
+    "" | s) echo "$n" ;;
+    m) echo $((n * 60)) ;;
+    h) echo $((n * 3600)) ;;
+    d) echo $((n * 86400)) ;;
+  esac
+}
+
+human_idle() { # seconds -> concise human duration
+  local s=$1
+  if [ "$s" -lt 60 ]; then printf '%ss' "$s"
+  elif [ "$s" -lt 3600 ]; then printf '%sm' $((s / 60))
+  else printf '%sh%02dm' $((s / 3600)) $((s % 3600 / 60))
+  fi
+}
+
 # ---------------------------------------------------------------- repository and config
 
 resolve_repo() {
@@ -166,6 +190,7 @@ load_config() {
   setcfg CHECK_CMD "" default
   setcfg MAX_WORKERS 3 default
   setcfg TIMEOUT 3h default
+  setcfg IDLE_TIMEOUT 5m default
   setcfg BASE "" default
   setcfg BRANCH_PREFIX wt/ default
   setcfg STATE_DIR "$parent/$name-orch" default
@@ -181,6 +206,7 @@ load_config() {
   case "$(cfg WORKSPACE)" in in-place | worktree) ;;
     *) die "WORKSPACE must be in-place or worktree (got '$(cfg WORKSPACE)')" ;; esac
   [[ "$(cfg MAX_WORKERS)" =~ ^[1-9][0-9]*$ ]] || die "MAX_WORKERS must be a positive integer"
+  duration_to_secs "$(cfg IDLE_TIMEOUT)" >/dev/null || die "IDLE_TIMEOUT must be 0/none or a duration like 300s, 5m, 1h (got '$(cfg IDLE_TIMEOUT)')"
   STATE=$(expand_path "$(cfg STATE_DIR)")
   WTROOT=$(expand_path "$(cfg WORKTREE_ROOT)")
   LOGS=$STATE/logs
@@ -286,6 +312,20 @@ task_running() {
   proc_alive "$(cat "$d/pid" 2>/dev/null)" || proc_alive "$(cat "$d/child.pid" 2>/dev/null)"
 }
 
+task_idle_secs() { # task -> seconds since latest output/process file mtime
+  local d out f m max=0 now
+  d=$(task_log "$1")
+  out=$(current_out "$1")
+  for f in "$out/events.jsonl" "$out/stderr.log" "$d/runner.log" "$d/pid" "$d/child.pid"; do
+    [ -e "$f" ] || continue
+    m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)
+    [ "${m:-0}" -gt "$max" ] && max=$m
+  done
+  [ "$max" -gt 0 ] || { echo 0; return; }
+  now=$(date -u +%s)
+  if [ "$now" -gt "$max" ]; then echo $((now - max)); else echo 0; fi
+}
+
 task_state() { # -> running|done|failed|timeout|stopped|interrupted|new|unknown
   local d code
   d=$(task_log "$1")
@@ -380,7 +420,7 @@ cmd_config() {
   local check
   check=$(cfg CHECK_CMD)
   printf '%-16s %s\n' "check command:" "${check:-(none)}"
-  printf '%-16s %s   timeout: %s\n' "max workers:" "$(cfg MAX_WORKERS)" "$(cfg TIMEOUT)"
+  printf '%-16s %s   timeout: %s   idle: %s\n' "max workers:" "$(cfg MAX_WORKERS)" "$(cfg TIMEOUT)" "$(cfg IDLE_TIMEOUT)"
   if [ "$(cfg WORKSPACE)" = in-place ]; then
     printf '%-16s %s\n' "workspace:" "in-place: a single worker edits $REPO directly; parallel tasks use --worktree"
   else
@@ -777,16 +817,22 @@ exec_worker() { # task mode out
 cmd_exec() { load_config; exec_worker "$@"; exit $?; }
 
 cmd_wait() {
-  local interval=15 tasks=() t st done_any
+  local interval=15 interval_set=0 idle_arg="" has_idle_arg=0 idle_limit=0 idle tasks=() t st done_any reported=()
   while [ $# -gt 0 ]; do
     case "$1" in
-      --interval) interval=${2:?}; shift ;;
+      --interval) interval=${2:?}; interval_set=1; shift ;;
+      --idle-timeout) idle_arg=${2:?}; has_idle_arg=1; shift ;;
       -*) die "unknown option $1" ;;
       *) valid_task "$1"; tasks+=("$1") ;;
     esac
     shift
   done
   load_config
+  [ "$has_idle_arg" = 1 ] || idle_arg=$(cfg IDLE_TIMEOUT)
+  idle_limit=$(duration_to_secs "$idle_arg") || die "invalid --idle-timeout '$idle_arg' (use 0/none or <N>[s|m|h|d])"
+  if [ "$interval_set" = 0 ] && [ "$idle_limit" -gt 0 ] && [ "$idle_limit" -lt "$interval" ]; then
+    interval=$idle_limit
+  fi
   if [ ${#tasks[@]} -eq 0 ]; then
     while IFS= read -r t; do [ -n "$t" ] && tasks+=("$t"); done < <(running_tasks)
     [ ${#tasks[@]} -gt 0 ] || { echo "no running workers"; return 0; }
@@ -794,16 +840,30 @@ cmd_wait() {
   for t in "${tasks[@]}"; do [ -d "$(task_log "$t")" ] || die "unknown task $t"; done
   while true; do
     done_any=0
+    reported=()
     for t in "${tasks[@]}"; do
       st=$(task_state "$t")
       if [ "$st" != running ]; then
         echo "$t $st exit=$(cat "$(task_log "$t")/exit_code" 2>/dev/null || echo -) report=$(report_status "$t")"
         done_any=1
+        reported+=("$t")
+      elif [ "$idle_limit" -gt 0 ]; then
+        idle=$(task_idle_secs "$t")
+        if [ "$idle" -ge "$idle_limit" ]; then
+          echo "$t stalled idle=$(human_idle "$idle") (still alive; inspect with 'orch log $t -n 3')"
+          done_any=1
+          reported+=("$t")
+        fi
       fi
     done
     if [ $done_any = 1 ]; then
-      local still=()
-      for t in "${tasks[@]}"; do [ "$(task_state "$t")" = running ] && still+=("$t"); done
+      local still=() r skip
+      for t in "${tasks[@]}"; do
+        [ "$(task_state "$t")" = running ] || continue
+        skip=0
+        for r in "${reported[@]}"; do [ "$t" = "$r" ] && { skip=1; break; }; done
+        [ "$skip" = 0 ] && still+=("$t")
+      done
       [ ${#still[@]} -gt 0 ] && echo "still running: ${still[*]}"
       return 0
     fi
@@ -826,7 +886,7 @@ elapsed() { # task -> human elapsed since created_at of current run
 }
 
 cmd_status() {
-  local all=0 tasks=() t d st wt br mode
+  local all=0 tasks=() t d st wt br mode idle_limit idle stalled_notes=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) all=1 ;;
@@ -836,6 +896,7 @@ cmd_status() {
     shift
   done
   load_config
+  idle_limit=$(duration_to_secs "$(cfg IDLE_TIMEOUT)")
   if [ ${#tasks[@]} -eq 0 ] && [ -d "$LOGS" ]; then
     for d in $(ls -1tr "$LOGS" 2>/dev/null); do [ -d "$LOGS/$d" ] && tasks+=("$d"); done
   fi
@@ -844,9 +905,16 @@ cmd_status() {
   for t in "${tasks[@]}"; do
     d=$(task_log "$t")
     st=$(task_state "$t")
+    if [ "$st" = running ] && [ "$idle_limit" -gt 0 ]; then
+      idle=$(task_idle_secs "$t")
+      if [ "$idle" -ge "$idle_limit" ]; then
+        st=stalled
+        stalled_notes+=("$t (idle $(human_idle "$idle"))")
+      fi
+    fi
     wt=$(task_ws "$t")
     mode=$(task_mode "$t")
-    if [ "$all" = 0 ] && [ "$st" != running ] && [ "$st" != interrupted ]; then
+    if [ "$all" = 0 ] && [ "$st" != running ] && [ "$st" != stalled ] && [ "$st" != interrupted ]; then
       if [ "$mode" = in-place ]; then
         [ -n "$(find "$d/exit_code" -mmin -1440 2>/dev/null)" ] || continue
       else
@@ -859,6 +927,9 @@ cmd_status() {
     printf '%-18s %-12s %-5s %-9s %-26s %-10s %-24s\n' "$t" "$st" "$(cat "$d/exit_code" 2>/dev/null || echo -)" \
       "$(elapsed "$t")" "$br" "$(report_status "$t")" "$(actual_model "$t")"
   done
+  if [ ${#stalled_notes[@]} -gt 0 ]; then
+    echo "stalled: ${stalled_notes[*]} — inspect 'orch log <TASK> -n 3', extend 'orch wait <TASK> --idle-timeout 10m', or recover 'orch stop <TASK> && orch resume <TASK> --continue'"
+  fi
 }
 
 cmd_log() {
