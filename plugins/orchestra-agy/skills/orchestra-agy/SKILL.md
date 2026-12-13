@@ -28,7 +28,9 @@ Task(s): $ARGUMENTS
 - Read **only** top-level project instructions (`GEMINI.md`, `AGENTS.md`, `CLAUDE.md`) and repo layout.
   - Scoped/independent task → let the implementation worker analyze the files directly.
   - Complex/cross-module task → dispatch a read-only `research` subagent (Template C in [worker-prompt.md](worker-prompt.md)) returning `<= 30 lines`.
-- **Unrelated requirements** (incl. mid-session additions): treat as independent tracks with separate Task IDs and independent review/integration lifecycles.
+- **Unrelated requirements** (incl. mid-session additions): treat as independent tracks (`DESIGNING -> WAITING_DECISION -> IMPLEMENTING -> REVIEWING -> MERGED`) with separate Task IDs and independent review/integration lifecycles.
+- **Requirement design (externalized)**: for tasks needing upfront design, spawn an `orchestra-worker` (Template C Design mode, `Workspace: "inherit"` or `"share"`, strictly **no repo edits**) to write the full design to `<state>/designs/<TASK_ID>.md` (`<orch> config get STATE_DIR`) and return only a `<= 15 line` decision card. Never load the full design doc into lead context unless the user asks; once decided, pass `<state>/designs/<TASK_ID>.md` + the user's brief choices to the implementation worker.
+- **Async decision routing & status board**: surface decisions as soon as ready (batching multiple ready tasks into one `ask_question` or `[Task ID]`-tagged list); always prefix each question with `[Task ID]` + options + `(Recommended)`. Accept partial replies (e.g. `A1: 1; B1: later`), advance answered tasks immediately, and append a 1-line-per-task status board (`[Task ID] state — pending Qs / design path`) whenever multiple tracks are active.
 - **Coupled tasks**: define shared contracts first (committed or in `<state>/contract/`).
 - **Strict `MAX_WORKERS` cap**: check `manage_subagents(Action: "list")` before every launch. Never exceed on your own; batch into waves (or launch mid-session if `< MAX_WORKERS`). Only ask via `ask_question` (waves [Recommended] / session N / `orch config set MAX_WORKERS N`) if waves clearly don't fit.
 - **Workspace**:

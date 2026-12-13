@@ -81,6 +81,7 @@ For in-place tasks, `meta` records the commit the run started from (`base=`), so
 <repo>/.orchestra/worker-rules.md   appended to every worker prompt
 <state>/prompts/<TASK>.md               task prompts written by the orchestrator
 <state>/contract/                       shared contracts that are not part of the repo
+<state>/designs/<TASK>.md              externalized requirement designs (lead reads only decision cards)
 <state>/logs/<TASK>/
     meta            task, mode, branch, base, worktree, one-off model/effort, created_at
     prompt.md       composed prompt: task + project rules + standard worker footer

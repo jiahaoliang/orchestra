@@ -41,15 +41,17 @@ Workflow & Completion report (<= 25 lines, NO source snippets, full diffs, or ve
 - **Workspace:** {{WORKSPACE_NOTE}}
 - **Objective:** {{OBJECTIVE}}
 - **Owned paths:** {{OWNED_PATHS}} | **Do NOT touch:** {{OFF_LIMITS}}
-- **Contracts / Pointers:** {{CONTRACTS_AND_FILES}}
+- **Design / Contracts / Pointers:** {{DESIGN_AND_CONTRACTS}} (e.g., read `<state>/designs/<TASK_ID>.md` + user decisions below)
 - **Acceptance criteria:** {{ACCEPTANCE_CRITERIA}}
 - **Validation:** {{VALIDATION_COMMANDS}}
 - **Parallel boundaries:** {{PARALLEL_NOTE}}
 ```
 
-## Template C — Read-Only Analyst / Reviewer Brief (`research` subagent)
+## Template C — Analyst / Design / Reviewer Brief
 
 - **Analysis mode:**
   `Analyze <target area / files> for "<objective>". Read-only. Return <= 30 lines: (1) Relevant files, (2) Key interfaces/constraints, (3) Recommended task split & owned paths, (4) Risks/questions. No raw code dumps.`
+- **Design mode** (write ONLY `<state>/designs/<TASK_ID>.md`; do NOT edit repo files):
+  `Design "<requirement>" for Task <TASK_ID>. Read relevant code, write the full technical design (approach, files, interfaces, edge cases) ONLY to <state>/designs/<TASK_ID>.md (never modify repo files), and return ONLY a <= 15 line decision card: (1) Design file path, (2) 2-3 sentence summary, (3) 1-3 decisions needing user input, each prefixed with [<TASK_ID>], 2-3 options, and (Recommended).`
 - **Review mode:**
   `Independently review workspace <ws_path> for Task <TASK_ID>. Run git -C <ws_path> status --short and git -C <ws_path> diff; verify scope (<owned> vs <off-limits>), contracts, acceptance criteria, and check results (<validation>). Also confirm main checkout is clean if isolated. Return ONLY: VERDICT: PASS | NEEDS_FIX followed by <= 15 concise bullets (file:line — issue — fix). No raw diffs or logs.`

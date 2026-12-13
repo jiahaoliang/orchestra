@@ -24,7 +24,9 @@ Tools: `Agent` (start workers), `SendMessage` (1:1 steering & resume), `TaskStop
 - Read **only** top-level project instructions (`CLAUDE.md`, `AGENTS.md`) and repo layout.
   - Scoped/independent task → let the implementation worker inspect its files directly.
   - Complex/cross-module task → dispatch a read-only Explore/subagent returning `<= 30 lines` (files, interfaces, split, risks).
-- Split into independent tasks; define shared contracts first if coupled (commit design contracts or place in `<state>/contract/`).
+- Split into independent tasks (or run unrelated requirements as independent pipelines); define shared contracts first if coupled (commit design contracts or place in `<state>/contract/`).
+- **Requirement design (externalized)**: for tasks needing upfront design, dispatch a subagent (Design mode in [worker-prompt.md](worker-prompt.md), strictly **no repo edits**) to write the full design to `<state>/designs/<TASK_ID>.md` (`orch config get STATE_DIR`) and return only a `<= 15 line` decision card. Never load the full design doc into lead context unless the user asks; once decided, pass `<state>/designs/<TASK_ID>.md` + the user's brief choices to the implementation worker.
+- **Async decision routing & status board**: unrelated requirements progress independently without waiting on each other; surface ready decisions immediately (batching ready ones into one `[Task ID]`-tagged `AskUserQuestion` / list), support partial replies, and append a 1-line-per-task status board whenever multiple tracks are active.
 - **Strict `MAX_WORKERS` cap**: count live agents before every launch (`ListAgents`). Never exceed on your own; run in waves or ask via `AskUserQuestion` (waves [Recommended] / session N / `orch config set MAX_WORKERS N`).
 - **Workspace**: solo/sequential → in-place (no `isolation`; check `git status --porcelain` clean ignoring `.claude/worktrees/`; never run concurrently with others); parallel → `isolation: "worktree"`.
 - **Prompts**: fill [worker-prompt.md](worker-prompt.md) concisely (`{{PROJECT_RULES}}` tells worker to read `.orchestra/worker-rules.md` itself if present; no secrets).

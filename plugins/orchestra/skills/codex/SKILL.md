@@ -25,6 +25,8 @@ CLI: `${CLAUDE_PLUGIN_ROOT}/bin/orch` (called `orch` below; if unexpanded, `../.
   - Scoped/independent task → let the Codex worker inspect its files directly.
   - Complex/cross-module task → dispatch a read-only Explore/general subagent returning `<= 30 lines` (files, interfaces, split, risks).
 - Split into independent tasks; define shared contracts first if coupled (in repo or `<state>/contract/`).
+- **Requirement design (externalized)**: for tasks needing upfront design, delegate to an `Agent` subagent restricted to writing ONLY `<state>/designs/<TASK_ID>.md` (zero repo edits) and returning a `<= 15 line` decision card (design path, 2–3 sentence summary, 1–3 `[Task ID]`-prefixed user questions with options + `(Recommended)`). Lead does not read the full design into context; after user decision, point the Codex prompt directly to `<state>/designs/<TASK_ID>.md` + the 2–3 line user choices.
+- **Async decision routing & status board**: unrelated requirements progress independently without waiting on each other; surface ready decisions immediately (batching ready ones into one `[Task ID]`-tagged `AskUserQuestion` / list), support partial replies, and append a 1-line-per-task status board whenever multiple tracks are active.
 - **Strict `MAX_WORKERS` cap**: never exceed via `--force` or config edits on your own. Run in waves; only ask via `AskUserQuestion` (waves [Recommended] / `ORCH_MAX_WORKERS=N` / `orch config set MAX_WORKERS N`) if waves don't fit.
 - **Workspace**: sequential/single → `in-place` (default, clean tree required, runs alone); parallel → `orch run <TASK> --worktree`.
 - **Prompts**: `orch new <TASK>`, fill all `{{PLACEHOLDER}}`s concisely (`orch` appends `.orchestra/worker-rules.md` and footer automatically; no secrets).
