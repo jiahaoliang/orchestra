@@ -1,5 +1,7 @@
 # orchestra
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 A plugin for an opt-in orchestration mode, supporting **Claude Code** (`plugins/orchestra/`) and **Antigravity (`agy`)** (`plugins/orchestra-agy/`). The orchestrator conducts: it interprets requirements, designs contracts, schedules work, reviews diffs and integrates. Workers play: they implement scoped tasks. The workers are **Codex CLI** processes (`/orchestra:codex` in Claude Code, `/orchestra-codex` in Antigravity), Claude **subagents** (`/orchestra:claude` in Claude Code), or Antigravity **subagents** (`/orchestra-agy` in Antigravity).
 
 Nothing happens unless you ask for it. The skills are user-invoked only (`disable-model-invocation: true`), so the orchestrator never enters this mode on its own:
@@ -20,6 +22,49 @@ Nothing happens unless you ask for it. The skills are user-invoked only (`disabl
 /orchestra-agy --model pro <development task(s)>
 ```
 
+## Architecture
+
+`orchestra` keeps the lead agent minimal as a single-entry **Router + Integrator**, so you can coordinate both a decomposed feature and multiple completely unrelated requirements without burning lead context:
+
+- **Thin Orchestrator (anti-compaction)**: the lead never reads large source files, full diffs, or verbose test logs—deep codebase analysis, full diff review, and repo-wide validation are delegated to workers and independent read-only reviewers.
+- **1:1 Star Topology (no shared board)**: unlike `/swarm` (which uses a public message board for one joint goal), subagent workers communicate 1:1 with the lead and never see unrelated tasks' prompts or context.
+- **Externalized Designs + Async `[Task ID]` Routing**: upfront designs are written to `<state>/designs/<TASK>.md`; the lead receives only a `<= 15`-line decision card, aggregates `[Task ID]`-tagged choices for the user, and advances each track independently.
+- **5m Stall Detection & Progressive Recovery**: `orch` checks log/event mtimes (`IDLE_TIMEOUT=5m`, zero polling) and `/orchestra-agy` arms a silent 5m one-shot watchdog; legitimate slow builds extend, while genuinely hung runs recover in-place via `orch stop` + `orch resume --continue` (or workspace preservation before subagent replacement).
+
+```mermaid
+flowchart TD
+    User["User (Single Entry)"] <-->|"Requirements and [Task ID] Decisions"| Lead["Thin Orchestrator (Claude Code or Antigravity agy)"]
+    Lead -->|"Analysis and Full Diff Review"| Review["Read-Only Analyst and Reviewer Subagents"]
+    Review -->|"<= 30-line Analysis / PASS or NEEDS_FIX"| Lead
+    Lead -->|"Design Mode (Zero Repo Edits)"| Design["Design Subagents -> state/designs/TASK.md"]
+    Design -->|"<= 15-line Decision Card"| Lead
+    Lead -->|"orch run / wait / resume / stop"| Codex["Codex CLI Workers (in-place or git worktree, IDLE_TIMEOUT=5m)"]
+    Codex -->|"<= 25-line Report + Uncommitted Diff"| Lead
+    Lead <-->|"1:1 send_message + 5m Watchdog"| Sub["Subagent Workers (Claude Agent or agy invoke_subagent)"]
+    Sub -->|"<= 25-line Report + Uncommitted Diff"| Lead
+    Lead -->|"Review --stat, Commit, git merge --no-ff"| Repo["Main Repository Branch"]
+```
+
+### Multi-requirement async pipeline
+
+```mermaid
+flowchart LR
+    subgraph TrackA["Track A: Independent Requirement A"]
+        A1["Design A -> designs/A.md"] --> A2["Decision Card A (<= 15 lines)"]
+        A2 --> A3["User Picks [A] Option"]
+        A3 --> A4["Isolated Worker A"]
+        A4 --> A5["Read-Only Reviewer A"]
+        A5 --> A6["Merge Track A"]
+    end
+    subgraph TrackB["Track B: Unrelated Requirement B"]
+        B1["Design B -> designs/B.md"] --> B2["Decision Card B (<= 15 lines)"]
+        B2 --> B3["User Picks [B] Option"]
+        B3 --> B4["Isolated Worker B"]
+        B4 --> B5["Read-Only Reviewer B"]
+        B5 --> B6["Merge Track B"]
+    end
+```
+
 ## What you get
 
 - **`codex` skill** (`/orchestra:codex` in Claude Code) & **`orchestra-codex` skill** (`/orchestra-codex` in Antigravity `agy`): the orchestrator playbook (understand → plan and define contracts → write worker prompts → launch and monitor → review → integrate → report), with safety rules learned in practice. Workers are Codex CLI processes.
@@ -27,7 +72,7 @@ Nothing happens unless you ask for it. The skills are user-invoked only (`disabl
 - **`orchestra-agy` skill** (`/orchestra-agy` in Antigravity `agy`): the same playbook with native Antigravity subagents as workers (`invoke_subagent` with `Workspace: "inherit" | "share" | "branch"`, and private 1:1 `send_message` steering). Unlike `/swarm` (which uses a shared public message board for one joint goal), `/orchestra-agy` uses a star topology with no shared board—making it ideal for coordinating **multiple independent or completely unrelated requirements** concurrently as well as decomposing a single task.
 - **`orch` CLI** (`bin/orch`, bash): process supervision that a prompt cannot provide. The orchestrator calls it by path; it is not put on your PATH. The `claude` and `orchestra-agy` skills use it only to read/update shared settings (`orch config get/set/unset`).
   - Composes each worker prompt: the task, then the project rules, then the standard worker rules and report format.
-  - Detached launch, `wait`, `status`, `log`, `report`, `resume`, `--continue` after interruptions, `stop`.
+  - Detached launch, `wait` (with `--idle-timeout`, default `IDLE_TIMEOUT=5m` stall detection), `status`, `log`, `report`, `resume`, `--continue` after interruptions, `stop`.
   - Concurrency limit, timeout, disk usage of worktrees, and a `cleanup` that refuses uncommitted or unmerged work.
 - **Thin-orchestrator design**: all four orchestrator skills keep the lead's context minimal to avoid compaction—the lead focuses on requirements, task decomposition, scheduling, and git integration, while delegating deep codebase analysis, full diff review (via independent read-only reviewers), and repo-wide validation to workers.
 - **Templates**: worker task, standard worker footer (operating rules + concise completion report), continue prompt, project config.
@@ -42,7 +87,7 @@ Nothing happens unless you ask for it. The skills are user-invoked only (`disabl
 | Talking to a worker | follow-up prompts between runs (`orch resume`) | `SendMessage` at any time (1:1 steering & resume) | `send_message` at any time (1:1 star topology, no shared board) |
 | Parallel isolation | `orch run --worktree` | Agent `isolation: "worktree"` | `Workspace: "share"` (or `"branch"`) |
 | Commits | impossible (sandbox keeps `.git` read-only) | forbidden by the worker rules, checked through the diff | forbidden by the worker rules, checked through the diff |
-| Supervision | `orch status/wait/stop/resume`, timeout | harness notifications, `ListAgents`, `TaskStop` | reactive wakeup, `manage_subagents` |
+| Supervision | `orch status/wait/stop/resume`, timeout, `IDLE_TIMEOUT=5m` | harness notifications, `ListAgents`, `TaskStop`, 5m check | reactive wakeup, `manage_subagents`, 5m one-shot watchdog |
 | Cleanup | `orch worktrees`, `orch cleanup` | `git worktree list`, `git worktree remove` | `manage_subagents` `kill` (only after integration & user consent) |
 
 Both modes follow the same rules for concurrency: at most `MAX_WORKERS` (default 3) workers run at once, and the lead never exceeds it on its own. If a plan needs more, the lead asks you, and applies your answer for the session (`ORCH_MAX_WORKERS=<n>`) or as the project default (`orch config set MAX_WORKERS <n>`).
