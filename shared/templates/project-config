@@ -1,0 +1,51 @@
+# orchestra project settings. Format: KEY=VALUE, whole-line comments only.
+# Precedence: orch run/resume flags > ORCH_<KEY> env > config.local > this file > defaults.
+# Show the effective values with: orch config
+
+# Where workers run: in-place = in the main checkout (one worker at a time, the tree
+# must be clean; reuses build outputs); worktree = every worker gets its own worktree.
+# Parallel tasks always use worktrees (orch run --worktree).
+#WORKSPACE=in-place
+
+# Codex model and reasoning effort. Empty = follow the Codex config (~/.codex/config.toml).
+# Prefer `orch config set MODEL ...` (config.local) for personal choices.
+#MODEL=
+#EFFORT=
+
+# Subagent workers of /orchestra:claude: model alias (sonnet | opus | haiku | fable) and
+# effort (low | medium | high | xhigh | max). Defaults: sonnet, xhigh.
+# Prefer `orch config set CLAUDE_MODEL ...` (config.local) for personal choices.
+#CLAUDE_MODEL=sonnet
+#CLAUDE_EFFORT=xhigh
+
+# Subagent workers of /orchestra-agy: model tier (inherit | pro | flash | flash_lite).
+# Default: inherit (uses the orchestrator's model).
+# Prefer `orch config set AGY_MODEL ...` (config.local) for personal choices.
+#AGY_MODEL=inherit
+
+# Codex sandbox: read-only | workspace-write | danger-full-access
+#SANDBOX=workspace-write
+# Allow network access inside the workspace-write sandbox (package installs, downloads).
+#NETWORK=false
+# Extra writable directories, space-separated; ~ and repo-relative paths allowed,
+# e.g. toolchain caches: ~/.cargo ~/.npm ~/.cache
+#WRITABLE_DIRS=
+# Add the repository's git directory to the writable roots.
+#GIT_DIR_WRITABLE=false
+
+# Command every worker must run and pass before finishing.
+#CHECK_CMD=
+
+# Concurrent workers (Codex or subagent). The orchestrator must ask the user before
+# going above this; it never raises it on its own.
+#MAX_WORKERS=3
+# Per run, GNU timeout syntax (30m, 3h); 0 = none.
+#TIMEOUT=3h
+# Stall detection: flag/wake if a running worker has no log/event output for this long (0 = off).
+#IDLE_TIMEOUT=5m
+# Base for new worker branches. Empty = the main worktree's current branch.
+#BASE=
+#BRANCH_PREFIX=wt/
+# Defaults: <repo-parent>/<repo>-orch (prompts, logs) and <repo-parent>/<repo>-wt (worktrees).
+#STATE_DIR=
+#WORKTREE_ROOT=

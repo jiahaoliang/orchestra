@@ -3,7 +3,8 @@
 # usage: bash tests/run.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-ORCH=$HERE/../plugins/orchestra/bin/orch
+BASH_ORCH=$HERE/../plugins/orchestra/bin/orch
+ORCH=${ORCH_TEST_BIN:-$BASH_ORCH}
 TMP=$(mktemp -d)
 trap 'pkill -f "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 
@@ -175,7 +176,7 @@ write_prompt "$TMP/proj-orch/prompts/t4.md"
 FAKE_CODEX_SLEEP=30 FAKE_THREAD_ID=44444444-0000-0000-0000-000000000000 "$ORCH" run t4 --worktree >/dev/null 2>&1
 L4=$TMP/proj-orch/logs/t4
 for i in $(seq 1 25); do [ -s "$L4/child.pid" ] && [ -s "$L4/events.jsonl" ] && break; sleep 0.2; done
-pkill -KILL -f "fake-codex" ; kill -KILL "$(cat "$L4/pid")" "$(cat "$L4/child.pid")" 2>/dev/null
+kill -KILL "$(cat "$L4/pid")" "$(cat "$L4/child.pid")" 2>/dev/null ; pkill -KILL -f "fake-codex" 2>/dev/null || true
 check "status: killed worker shows interrupted" 'wait_state t4 interrupted'
 "$ORCH" resume t4 --continue --foreground >/dev/null 2>&1
 check "resume --continue: continue prompt and session id recovered from events" 'grep -q "interrupted" "$L4/resume1/prompt.md" && contains "$(last_args)" 44444444-0000-0000-0000-000000000000 && [ "$(task_state_of t4)" = done ]'
@@ -285,8 +286,13 @@ check "stall recovery: stop + resume --continue finishes cleanly" '[ "$(task_sta
 AGY_PLUGIN=$HERE/../plugins/orchestra-agy
 AGY_ORCH=$AGY_PLUGIN/bin/orch
 check "agy plugin: manifest and skills exist" '[ -f "$AGY_PLUGIN/plugin.json" ] && [ -f "$AGY_PLUGIN/skills/orchestra-codex/SKILL.md" ] && [ -f "$AGY_PLUGIN/skills/orchestra-agy/SKILL.md" ] && [ -f "$AGY_PLUGIN/skills/orchestra-agy/worker-prompt.md" ]'
-check "agy plugin: bin/orch is executable and matches plugins/orchestra/bin/orch" '[ -x "$AGY_ORCH" ] && cmp -s "$ORCH" "$AGY_ORCH"'
+check "agy plugin: bin/orch is executable and matches plugins/orchestra/bin/orch" '[ -x "$AGY_ORCH" ] && cmp -s "$BASH_ORCH" "$AGY_ORCH"'
 check "agy plugin: templates match plugins/orchestra/templates" 'diff -rq "$HERE/../plugins/orchestra/templates" "$AGY_PLUGIN/templates" >/dev/null'
+check "shared: scripts/sync.sh --check passes" 'bash "$HERE/../scripts/sync.sh" --check >/dev/null'
+check "shared: bash remains active in both plugins" 'head -1 "$BASH_ORCH" | grep -q bash && head -1 "$AGY_ORCH" | grep -q bash'
+if command -v node >/dev/null 2>&1; then
+  check "shared: orch.mjs is executable and passes node --check" '[ -x "$HERE/../shared/bin/orch.mjs" ] && node --check "$HERE/../shared/bin/orch.mjs"'
+fi
 R_AGY=$(new_repo agyproj)
 out=$(cd "$R_AGY" && "$AGY_ORCH" config 2>&1); rc=$?
 check "agy plugin: bundled orch config works standalone" '[ $rc -eq 0 ] && contains "$out" "$TMP/agyproj-orch"' "$out"

@@ -111,12 +111,15 @@ expand_path() { # path -> absolute (handles ~ and repo-relative)
 
 valid_task() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "invalid task id '$1' (letters, digits, . _ -; max 64)"; }
 
-proc_alive() { # pid -> 0 if a orch/codex/timeout process with that pid exists
-  local pid=$1 args
+proc_alive() { # pid -> 0 if a live (non-zombie) orch/codex/timeout process with that pid exists
+  local pid=$1 info stat
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  args=$(ps -p "$pid" -o args= 2>/dev/null) || return 0
-  case "$args" in *orch* | *codex* | *timeout*) return 0 ;; esac
+  info=$(ps -p "$pid" -o stat=,args= 2>/dev/null) || return 0
+  info=$(trim "$info")
+  stat=${info%%[[:space:]]*}
+  case "$stat" in Z* | z*) return 1 ;; esac
+  case "$info" in *orch* | *codex* | *timeout*) return 0 ;; esac
   return 1
 }
 

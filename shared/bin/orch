@@ -1,0 +1,1118 @@
+#!/usr/bin/env bash
+# orch — orchestra CLI.
+# Runs Codex CLI workers for a Claude Code or Antigravity (agy) orchestrator, in the main checkout or in
+# isolated git worktrees: per-project config, model/effort resolution, detached
+# launch, wait, resume, stop, status, disk usage and safe cleanup. See `orch help`.
+# The same config also holds the settings of /orchestra:claude and /orchestra-agy subagent workers.
+set -uo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
+
+ORCH_VERSION=0.2.0
+SELF=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")
+PLUGIN_ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
+TEMPLATES=$PLUGIN_ROOT/templates
+CODEX_BIN=${ORCH_CODEX_BIN:-codex}
+CODEX_HOME_DIR=${CODEX_HOME:-$HOME/.codex}
+PROJECT_DIR_NAME=.orchestra
+
+CONFIG_KEYS="WORKSPACE MODEL EFFORT CLAUDE_MODEL CLAUDE_EFFORT AGY_MODEL SANDBOX NETWORK WRITABLE_DIRS GIT_DIR_WRITABLE CHECK_CMD MAX_WORKERS TIMEOUT IDLE_TIMEOUT BASE BRANCH_PREFIX STATE_DIR WORKTREE_ROOT"
+
+die() { echo "orch: $*" >&2; exit 2; }
+warn() { echo "orch: warning: $*" >&2; }
+
+usage() {
+  cat <<'EOF'
+orch — run Codex CLI workers for a lead orchestrator (orchestra)
+
+Usage: orch <command> [args]
+
+Setup
+  config                     Show effective settings, incl. the Codex model and
+                             reasoning effort workers will use and their source
+  config set <KEY> <VALUE>   Persist a project override in .orchestra/config.local
+  config unset <KEY>         Remove an override from .orchestra/config.local
+  init                       Create .orchestra/config and worker-rules.md (never overwrites)
+  new <TASK>                 Create <state>/prompts/<TASK>.md from the worker template
+
+Workers
+  run <TASK> [opts]          Start a Codex worker (detached). WORKSPACE=in-place (default):
+                             in the main checkout, which must be clean, and alone.
+                             --worktree: own worktree + branch, for parallel tasks.
+      --worktree | --in-place  Override WORKSPACE for this task
+      --allow-dirty          In place: start even if the main checkout has changes
+      --prompt FILE          Task prompt (default <state>/prompts/<TASK>.md)
+      --branch NAME          Worktree branch (default <BRANCH_PREFIX><task, lowercased>)
+      --base REF             Base for a new worktree branch (default BASE or current branch)
+      --model M --effort E   One-off model / reasoning effort override
+      --foreground           Run in the foreground (blocks until the worker exits)
+      --force                Ignore MAX_WORKERS (only with the user's consent; prefer
+                             ORCH_MAX_WORKERS=<n> so the approved number still applies)
+      --new-session          Archive the previous session's logs and start a new session
+  resume <TASK> (--prompt FILE | --continue) [--model M] [--effort E] [--foreground]
+                             Send a follow-up to the worker's Codex session;
+                             --continue = "you were interrupted, finish the task"
+  wait [TASK...] [--interval S] [--idle-timeout DUR]
+                             Block until any listed (default: all running) worker
+                             stops running or has no output for IDLE_TIMEOUT (default 5m).
+                             Prints its state. Run it in the background.
+  status [TASK...] [--all]   Show worker states (default: running, interrupted, finished
+                             in place within 24 h, or with an existing worktree)
+  log <TASK> [-n N]          Recent agent messages and commands of the current run
+  report <TASK>              Print the worker's final report
+  stop <TASK>                Terminate a running worker
+  worktrees                  List worker worktrees: disk usage, merged, uncommitted changes
+  cleanup <TASK> [--delete-branch]
+  cleanup --merged [--delete-branch]
+                             Remove a worker worktree (or every merged one) if it is clean
+                             and merged into its base; logs are kept
+
+Other
+  version | help
+
+Settings precedence: run/resume flags > ORCH_<KEY> environment > .orchestra/config.local
+> .orchestra/config > defaults. Empty MODEL / EFFORT = follow the Codex config
+($CODEX_HOME/config.toml), i.e. orch passes no override and Codex decides.
+CLAUDE_MODEL (default sonnet) / CLAUDE_EFFORT (default xhigh) are read by the
+/orchestra:claude skill for its subagent workers; orch itself does not use them.
+AGY_MODEL (default inherit) is read by the /orchestra-agy skill for Antigravity
+subagent workers; orch itself does not use it.
+EOF
+}
+
+# ---------------------------------------------------------------- helpers
+
+trim() { local s=$1; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+
+unquote() {
+  local s=$1
+  if [ ${#s} -ge 2 ]; then
+    case "$s" in \"*\") s=${s:1:${#s}-2} ;; \'*\') s=${s:1:${#s}-2} ;; esac
+  fi
+  printf '%s' "$s"
+}
+
+is_key() { case " $CONFIG_KEYS " in *" $1 "*) return 0 ;; esac; return 1; }
+
+cfg() { local n="CFG_$1"; printf '%s' "${!n-}"; }
+src() { local n="SRC_$1"; printf '%s' "${!n-}"; }
+setcfg() { printf -v "CFG_$1" '%s' "$2"; printf -v "SRC_$1" '%s' "$3"; }
+
+truthy() { case "$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')" in 1 | true | yes | on) return 0 ;; esac; return 1; }
+
+expand_path() { # path -> absolute (handles ~ and repo-relative)
+  local p=$1
+  case "$p" in
+    "~") p=$HOME ;;
+    "~/"*) p=$HOME/${p#\~/} ;;
+  esac
+  case "$p" in /*) ;; *) p=$REPO/$p ;; esac
+  printf '%s' "$p"
+}
+
+valid_task() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "invalid task id '$1' (letters, digits, . _ -; max 64)"; }
+
+proc_alive() { # pid -> 0 if a live (non-zombie) orch/codex/timeout process with that pid exists
+  local pid=$1 info stat
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  info=$(ps -p "$pid" -o stat=,args= 2>/dev/null) || return 0
+  info=$(trim "$info")
+  stat=${info%%[[:space:]]*}
+  case "$stat" in Z* | z*) return 1 ;; esac
+  case "$info" in *orch* | *codex* | *timeout*) return 0 ;; esac
+  return 1
+}
+
+now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+duration_to_secs() { # ""|0|none -> 0, <N>[s|m|h|d] -> seconds
+  local v n unit
+  v=$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')
+  case "$v" in "" | 0 | none) echo 0; return 0 ;; esac
+  [[ "$v" =~ ^([0-9]+)([smhd]?)$ ]] || return 1
+  n=$((10#${BASH_REMATCH[1]}))
+  unit=${BASH_REMATCH[2]}
+  case "$unit" in
+    "" | s) echo "$n" ;;
+    m) echo $((n * 60)) ;;
+    h) echo $((n * 3600)) ;;
+    d) echo $((n * 86400)) ;;
+  esac
+}
+
+human_idle() { # seconds -> concise human duration
+  local s=$1
+  if [ "$s" -lt 60 ]; then printf '%ss' "$s"
+  elif [ "$s" -lt 3600 ]; then printf '%sm' $((s / 60))
+  else printf '%sh%02dm' $((s / 3600)) $((s % 3600 / 60))
+  fi
+}
+
+# ---------------------------------------------------------------- repository and config
+
+resolve_repo() {
+  local start=${ORCH_REPO:-$PWD} line
+  line=$(git -C "$start" worktree list --porcelain 2>/dev/null | head -1) || true
+  [ -n "$line" ] || die "not inside a git repository: $start"
+  REPO=${line#worktree }
+  GIT_COMMON=$(cd "$start" && cd "$(git rev-parse --git-common-dir)" && pwd) || die "cannot resolve git dir"
+  [ -d "$REPO" ] || die "main worktree not found: $REPO"
+  PROJECT_DIR=$REPO/$PROJECT_DIR_NAME
+}
+
+load_file() { # file label
+  local file=$1 label=$2 line key val n=0
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=${line%$'\r'}
+    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ "$line" =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=(.*)$ ]] || die "$label:$n: expected KEY=VALUE"
+    key=${BASH_REMATCH[1]}
+    val=$(unquote "$(trim "${BASH_REMATCH[2]}")")
+    is_key "$key" || die "$label:$n: unknown key '$key' (known: $CONFIG_KEYS)"
+    setcfg "$key" "$val" "$label"
+  done <"$file"
+}
+
+load_config() {
+  resolve_repo
+  local name parent k env
+  name=$(basename "$REPO")
+  parent=$(dirname "$REPO")
+  setcfg WORKSPACE in-place default
+  setcfg MODEL "" default
+  setcfg EFFORT "" default
+  setcfg CLAUDE_MODEL sonnet default
+  setcfg CLAUDE_EFFORT xhigh default
+  setcfg AGY_MODEL inherit default
+  setcfg SANDBOX workspace-write default
+  setcfg NETWORK false default
+  setcfg WRITABLE_DIRS "" default
+  setcfg GIT_DIR_WRITABLE false default
+  setcfg CHECK_CMD "" default
+  setcfg MAX_WORKERS 3 default
+  setcfg TIMEOUT 3h default
+  setcfg IDLE_TIMEOUT 5m default
+  setcfg BASE "" default
+  setcfg BRANCH_PREFIX wt/ default
+  setcfg STATE_DIR "$parent/$name-orch" default
+  setcfg WORKTREE_ROOT "$parent/$name-wt" default
+  load_file "$PROJECT_DIR/config" "$PROJECT_DIR_NAME/config"
+  load_file "$PROJECT_DIR/config.local" "$PROJECT_DIR_NAME/config.local"
+  for k in $CONFIG_KEYS; do
+    env="ORCH_$k"
+    if [ -n "${!env+x}" ]; then setcfg "$k" "${!env}" "env $env"; fi
+  done
+  case "$(cfg SANDBOX)" in read-only | workspace-write | danger-full-access) ;;
+    *) die "SANDBOX must be read-only, workspace-write or danger-full-access (got '$(cfg SANDBOX)')" ;; esac
+  case "$(cfg WORKSPACE)" in in-place | worktree) ;;
+    *) die "WORKSPACE must be in-place or worktree (got '$(cfg WORKSPACE)')" ;; esac
+  [[ "$(cfg MAX_WORKERS)" =~ ^[1-9][0-9]*$ ]] || die "MAX_WORKERS must be a positive integer"
+  duration_to_secs "$(cfg IDLE_TIMEOUT)" >/dev/null || die "IDLE_TIMEOUT must be 0/none or a duration like 300s, 5m, 1h (got '$(cfg IDLE_TIMEOUT)')"
+  STATE=$(expand_path "$(cfg STATE_DIR)")
+  WTROOT=$(expand_path "$(cfg WORKTREE_ROOT)")
+  LOGS=$STATE/logs
+}
+
+# Read a key from the Codex config (top level, or the active legacy [profiles.<name>] table).
+codex_cfg_get() {
+  local f=$CODEX_HOME_DIR/config.toml
+  [ -f "$f" ] || return 0
+  awk -v want="$1" '
+    function val(s) { sub(/^[^=]*=[ \t]*/, "", s); sub(/[ \t]+#.*$/, "", s); sub(/[ \t]+$/, "", s)
+                      if (s ~ /^".*"$/ || s ~ /^\x27.*\x27$/) s = substr(s, 2, length(s) - 2); return s }
+    /^[ \t]*\[/ { section = $0; gsub(/^[ \t]*\[+[ \t]*|[ \t]*\]+[ \t]*$/, "", section); next }
+    section == "" && $0 ~ "^[ \t]*profile[ \t]*=" { prof = val($0) }
+    $0 ~ "^[ \t]*" want "[ \t]*=" { if (section == "") top = val($0); else sv[section] = val($0) }
+    END { if (prof != "" && (("profiles." prof) in sv)) print sv["profiles." prof]; else if (top != "") print top }
+  ' "$f"
+}
+
+codex_cfg_label() {
+  local p=$CODEX_HOME_DIR/config.toml
+  case "$p" in "$HOME"/*) p="~/${p#"$HOME"/}" ;; esac
+  printf '%s' "$p"
+}
+
+# describe_setting KEY CODEX_KEY ONEOFF -> sets DESC_VALUE, DESC_SOURCE, DESC_FLAG(value to pass or empty)
+describe_setting() {
+  local key=$1 ckey=$2 oneoff=${3:-} v
+  if [ -n "$oneoff" ]; then
+    DESC_VALUE=$oneoff DESC_SOURCE="command-line flag" DESC_FLAG=$oneoff
+  elif [ -n "$(cfg "$key")" ]; then
+    DESC_VALUE=$(cfg "$key") DESC_SOURCE=$(src "$key") DESC_FLAG=$(cfg "$key")
+  else
+    v=$(codex_cfg_get "$ckey")
+    DESC_FLAG=""
+    if [ -n "$v" ]; then DESC_VALUE=$v DESC_SOURCE="follows Codex config $(codex_cfg_label)"
+    else DESC_VALUE="(Codex built-in default)" DESC_SOURCE="not set in $(codex_cfg_label)"; fi
+  fi
+}
+
+writable_roots() { # prints one absolute path per line
+  local d list
+  set -f
+  list=$(cfg WRITABLE_DIRS)
+  for d in $list; do expand_path "$d"; echo; done
+  set +f
+  if truthy "$(cfg GIT_DIR_WRITABLE)"; then echo "$GIT_COMMON"; fi
+}
+
+base_ref() {
+  local b
+  b=$(cfg BASE)
+  if [ -z "$b" ]; then b=$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null) || b=HEAD; fi
+  printf '%s' "$b"
+}
+
+# ---------------------------------------------------------------- worker state
+
+task_log() { printf '%s' "$LOGS/$1"; }
+
+meta_get() { # task key
+  local f
+  f=$(task_log "$1")/meta
+  [ -f "$f" ] || return 0
+  sed -n "s/^$2=//p" "$f" | tail -1
+}
+
+task_mode() { local m; m=$(meta_get "$1" mode); printf '%s' "${m:-worktree}"; }
+task_ws() { local w; w=$(meta_get "$1" worktree); printf '%s' "${w:-$WTROOT/$1}"; }
+
+task_base() { # task -> ref its work is merged into
+  local b
+  b=$(meta_get "$1" base)
+  if [ -n "$b" ] && git -C "$REPO" rev-parse --verify --quiet "$b^{commit}" >/dev/null; then printf '%s' "$b"; else base_ref; fi
+}
+
+worker_worktrees() { # registered worktrees under WORKTREE_ROOT, one path per line
+  git -C "$REPO" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r p; do
+    case "$p" in "$WTROOT"/*) printf '%s\n' "$p" ;; esac
+  done
+}
+
+human_k() { # KiB -> human readable
+  awk -v k="$1" 'BEGIN { split("K M G T", u, " "); s = k + 0; i = 1
+    while (s >= 1024 && i < 4) { s /= 1024; i++ }
+    fmt = (s < 10 && i > 1) ? "%.1f%s" : "%.0f%s"; printf fmt, s, u[i] }'
+}
+
+session_id() {
+  local d sid
+  d=$(task_log "$1")
+  sid=$(cat "$d/session_id" 2>/dev/null)
+  if [ -z "$sid" ] && [ -f "$d/events.jsonl" ]; then
+    sid=$(head -1 "$d/events.jsonl" | sed -n 's/.*"thread_id":"\([^"]*\)".*/\1/p')
+    [ -n "$sid" ] && echo "$sid" >"$d/session_id"
+  fi
+  printf '%s' "$sid"
+}
+
+task_running() {
+  local d
+  d=$(task_log "$1")
+  proc_alive "$(cat "$d/pid" 2>/dev/null)" || proc_alive "$(cat "$d/child.pid" 2>/dev/null)"
+}
+
+task_idle_secs() { # task -> seconds since latest output/process file mtime
+  local d out f m max=0 now
+  d=$(task_log "$1")
+  out=$(current_out "$1")
+  for f in "$out/events.jsonl" "$out/stderr.log" "$d/runner.log" "$d/pid" "$d/child.pid"; do
+    [ -e "$f" ] || continue
+    m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)
+    [ "${m:-0}" -gt "$max" ] && max=$m
+  done
+  [ "$max" -gt 0 ] || { echo 0; return; }
+  now=$(date -u +%s)
+  if [ "$now" -gt "$max" ]; then echo $((now - max)); else echo 0; fi
+}
+
+task_state() { # -> running|done|failed|timeout|stopped|interrupted|new|unknown
+  local d code
+  d=$(task_log "$1")
+  [ -d "$d" ] || { echo unknown; return; }
+  # exit_code is removed before every start, so its presence means the latest run ended.
+  if [ ! -f "$d/exit_code" ] && task_running "$1"; then
+    echo running
+    return
+  fi
+  # Re-check exit_code after task_running: the supervisor writes exit_code right before exiting.
+  if [ -f "$d/exit_code" ]; then
+    code=$(cat "$d/exit_code")
+    if [ -f "$d/stopped" ]; then echo stopped
+    elif [ "$code" = 0 ]; then echo done
+    elif [ "$code" = 124 ]; then echo timeout
+    else echo failed; fi
+    return
+  fi
+  if [ -f "$d/pid" ] || [ -f "$d/events.jsonl" ]; then echo interrupted; return; fi
+  echo new
+}
+
+running_tasks() {
+  local d t
+  [ -d "$LOGS" ] || return 0
+  for d in "$LOGS"/*/; do
+    [ -d "$d" ] || continue
+    t=$(basename "$d")
+    [ -f "$d/exit_code" ] && continue
+    task_running "$t" && echo "$t"
+  done
+}
+
+current_out() { # task -> dir of the current/last run
+  local d c
+  d=$(task_log "$1")
+  c=$(cat "$d/current" 2>/dev/null)
+  if [ -n "$c" ] && [ -d "$c" ]; then printf '%s' "$c"; else printf '%s' "$d"; fi
+}
+
+report_status() { # task -> COMPLETED|BLOCKED|FAILED|-
+  local f s
+  f=$(task_log "$1")/report.md
+  [ -s "$f" ] || { echo -; return; }
+  s=$(grep -m1 -o -E 'Status:?\**:?[[:space:]]*\**[[:space:]]*(COMPLETED|BLOCKED|FAILED)' "$f" | grep -o -E 'COMPLETED|BLOCKED|FAILED')
+  echo "${s:--}"
+}
+
+actual_model() { # task -> "model/effort" from the Codex rollout file, cached
+  local d sid f m e tc
+  d=$(task_log "$1")
+  if [ -s "$d/actual_model" ]; then cat "$d/actual_model"; return; fi
+  sid=$(session_id "$1")
+  [ -n "$sid" ] && [ -d "$CODEX_HOME_DIR/sessions" ] || { echo "?"; return; }
+  f=$(find "$CODEX_HOME_DIR/sessions" -name "rollout-*$sid.jsonl" 2>/dev/null | head -1)
+  [ -n "$f" ] || { echo "?"; return; }
+  tc=$(grep '"type":"turn_context"' "$f" | tail -1)
+  m=$(printf '%s' "$tc" | grep -o -E '"model":"[^"]*"' | head -1 | cut -d'"' -f4)
+  e=$(printf '%s' "$tc" | grep -o -E '"(effort|reasoning_effort)":"[^"]*"' | head -1 | cut -d'"' -f4)
+  [ -n "$m" ] || { echo "?"; return; }
+  echo "$m/${e:-?}" | tee "$d/actual_model"
+}
+
+# ---------------------------------------------------------------- commands: setup
+
+cmd_config() {
+  case "${1:-}" in
+    set) shift; config_set "$@"; return ;;
+    unset) shift; config_unset "$@"; return ;;
+    get) shift; load_config; is_key "${1:-}" || die "usage: orch config get <KEY>"; cfg "$1"; echo; return ;;
+    "" | show) ;;
+    *) die "usage: orch config [show|get KEY|set KEY VALUE|unset KEY]" ;;
+  esac
+  load_config
+  local cver cpath roots net f base
+  cpath=$(command -v "$CODEX_BIN" 2>/dev/null) || cpath=""
+  if [ -n "$cpath" ]; then cver=$("$CODEX_BIN" --version 2>/dev/null | head -1); else cver="NOT FOUND"; fi
+  echo "orchestra $ORCH_VERSION"
+  printf '%-16s %s\n' "repository:" "$REPO"
+  printf '%-16s %s\n' "codex:" "${cver:-unknown}${cpath:+ ($cpath)}"
+  describe_setting MODEL model
+  printf '%-16s %-24s [%s]\n' "model:" "$DESC_VALUE" "$DESC_SOURCE"
+  describe_setting EFFORT model_reasoning_effort
+  printf '%-16s %-24s [%s]\n' "reasoning:" "$DESC_VALUE" "$DESC_SOURCE"
+  printf '%-16s %-24s [%s]\n' "subagent model:" "$(cfg CLAUDE_MODEL)" "$(src CLAUDE_MODEL) — /orchestra:claude workers"
+  printf '%-16s %-24s [%s]\n' "subagent effort:" "$(cfg CLAUDE_EFFORT)" "$(src CLAUDE_EFFORT) — /orchestra:claude workers"
+  printf '%-16s %-24s [%s]\n' "agy model:" "$(cfg AGY_MODEL)" "$(src AGY_MODEL) — /orchestra-agy workers"
+  if truthy "$(cfg NETWORK)"; then net="network on"; else net="network off"; fi
+  printf '%-16s %s\n' "sandbox:" "$(cfg SANDBOX), $net"
+  roots=$(writable_roots | tr '\n' ' ')
+  printf '%-16s %s\n' "extra writable:" "${roots:-(none)}"
+  local check
+  check=$(cfg CHECK_CMD)
+  printf '%-16s %s\n' "check command:" "${check:-(none)}"
+  printf '%-16s %s   timeout: %s   idle: %s\n' "max workers:" "$(cfg MAX_WORKERS)" "$(cfg TIMEOUT)" "$(cfg IDLE_TIMEOUT)"
+  if [ "$(cfg WORKSPACE)" = in-place ]; then
+    printf '%-16s %s\n' "workspace:" "in-place: a single worker edits $REPO directly; parallel tasks use --worktree"
+  else
+    printf '%-16s %s\n' "workspace:" "worktree: every worker gets its own worktree and branch"
+  fi
+  base=$(base_ref)
+  if [ -z "$(cfg BASE)" ]; then base="$base (current branch)"; fi
+  printf '%-16s %s\n' "base branch:" "$base"
+  printf '%-16s %s   branches: %s<task>\n' "worktrees:" "$WTROOT/<task>" "$(cfg BRANCH_PREFIX)"
+  printf '%-16s %s\n' "state/logs:" "$STATE"
+  local wts p n=0 k=0
+  wts=$(worker_worktrees)
+  if [ -n "$wts" ]; then
+    while IFS= read -r p; do n=$((n + 1)); k=$((k + $(du -sk "$p" 2>/dev/null | cut -f1))); done <<<"$wts"
+    printf '%-16s %s\n' "disk:" "$n worker worktree(s) use $(human_k "$k") — 'orch worktrees' shows which can be removed"
+  fi
+  for f in config config.local worker-rules.md; do
+    if [ -f "$PROJECT_DIR/$f" ]; then printf '%-16s %s\n' "project file:" "$PROJECT_DIR_NAME/$f"; fi
+  done
+  [ -f "$PROJECT_DIR/config" ] || [ -f "$PROJECT_DIR/config.local" ] || printf '%-16s %s\n' "project file:" "(none; defaults in use — 'orch init' creates one)"
+  local running
+  running=$(running_tasks | tr '\n' ' ')
+  [ -n "$running" ] && printf '%-16s %s\n' "running:" "$running"
+  echo
+  echo "Change model/effort for this project: orch config set MODEL <name> | orch config set EFFORT <level>"
+  echo "  (stored in $PROJECT_DIR_NAME/config.local; 'orch config unset MODEL' follows the Codex config again)"
+  echo "One-off: orch run|resume <TASK> --model <name> --effort <level>"
+  echo "Subagent workers (/orchestra:claude): orch config set CLAUDE_MODEL <alias> | CLAUDE_EFFORT <level>"
+  echo "Antigravity subagents (/orchestra-agy): orch config set AGY_MODEL <inherit|pro|flash|flash_lite>"
+  [ -n "$cpath" ] || { warn "Codex CLI not found on PATH"; return 1; }
+  command -v setsid >/dev/null || warn "setsid not found; workers are started with nohup only"
+  command -v timeout >/dev/null || warn "timeout not found; TIMEOUT is not enforced"
+  return 0
+}
+
+config_set() {
+  [ $# -eq 2 ] || die "usage: orch config set <KEY> <VALUE>"
+  local key value f tmp
+  key=$(echo "$1" | tr '[:lower:]' '[:upper:]')
+  value=$2
+  is_key "$key" || die "unknown key '$1' (known: $CONFIG_KEYS)"
+  case "$value" in *$'\n'*) die "value must be a single line" ;; esac
+  resolve_repo
+  mkdir -p "$PROJECT_DIR"
+  f=$PROJECT_DIR/config.local
+  [ -f "$f" ] || printf '# Personal orchestra overrides (KEY=VALUE). Usually not committed.\n' >"$f"
+  tmp=$(mktemp)
+  grep -v -E "^[[:space:]]*$key[[:space:]]*=" "$f" >"$tmp" || true
+  printf '%s=%s\n' "$key" "$value" >>"$tmp"
+  cat "$tmp" >"$f" && rm -f "$tmp"
+  echo "set $key=$value in $PROJECT_DIR_NAME/config.local"
+  gitignore_hint
+}
+
+config_unset() {
+  [ $# -eq 1 ] || die "usage: orch config unset <KEY>"
+  local key f tmp
+  key=$(echo "$1" | tr '[:lower:]' '[:upper:]')
+  is_key "$key" || die "unknown key '$1'"
+  resolve_repo
+  f=$PROJECT_DIR/config.local
+  [ -f "$f" ] || { echo "nothing to unset ($PROJECT_DIR_NAME/config.local does not exist)"; return 0; }
+  tmp=$(mktemp)
+  grep -v -E "^[[:space:]]*$key[[:space:]]*=" "$f" >"$tmp" || true
+  cat "$tmp" >"$f" && rm -f "$tmp"
+  echo "removed $key from $PROJECT_DIR_NAME/config.local"
+}
+
+gitignore_hint() {
+  git -C "$REPO" check-ignore -q "$PROJECT_DIR_NAME/config.local" 2>/dev/null ||
+    echo "hint: $PROJECT_DIR_NAME/config.local is not git-ignored; add it to .gitignore if it holds personal settings"
+}
+
+cmd_init() {
+  resolve_repo
+  mkdir -p "$PROJECT_DIR"
+  local f
+  for f in config worker-rules.md; do
+    if [ -e "$PROJECT_DIR/$f" ]; then echo "exists:  $PROJECT_DIR_NAME/$f (left unchanged)"
+    else cp "$TEMPLATES/project-$f" "$PROJECT_DIR/$f" && echo "created: $PROJECT_DIR_NAME/$f"; fi
+  done
+  gitignore_hint
+}
+
+cmd_new() {
+  [ $# -eq 1 ] || die "usage: orch new <TASK>"
+  valid_task "$1"
+  load_config
+  local f=$STATE/prompts/$1.md content
+  [ -e "$f" ] && die "prompt already exists: $f"
+  mkdir -p "$STATE/prompts"
+  content=$(cat "$TEMPLATES/worker-task.md")
+  printf '%s\n' "${content//\{\{TASK_ID\}\}/$1}" >"$f"
+  echo "$f"
+}
+
+# ---------------------------------------------------------------- commands: workers
+
+compose_footer() { # mode workspace branch -> footer text with substitutions
+  local text check note
+  text=$(cat "$TEMPLATES/worker-footer.md")
+  check=$(cfg CHECK_CMD)
+  if [ -n "$check" ]; then check="Run \`$check\`; it must pass before you finish (or report exactly why it cannot)."
+  else check="Run the relevant formatting, lint and test commands for the code you changed."; fi
+  if [ "$1" = in-place ]; then
+    note="Your working directory is the repository's main checkout \`$2\` (branch \`$3\`). It is shared with the user and the orchestrator: change only files in your scope, and never revert, delete or reformat changes you did not make."
+  else
+    note="Your working directory is the git worktree \`$2\` (branch \`$3\`), created for this task only."
+  fi
+  text=${text//\{\{WORKSPACE_NOTE\}\}/$note}
+  text=${text//\{\{CHECK_STEP\}\}/$check}
+  printf '%s\n' "$text"
+}
+
+start_worker() { # task mode outdir foreground
+  local task=$1 mode=$2 out=$3 fg=$4 d pid i
+  d=$(task_log "$task")
+  rm -f "$d/exit_code" "$d/exit_code.tmp" "$d/stopped" "$d/pid" "$d/child.pid"
+  if [ "$fg" = 1 ]; then
+    exec_worker "$task" "$mode" "$out"
+    return $?
+  fi
+  if command -v setsid >/dev/null; then
+    setsid nohup "$SELF" _exec "$task" "$mode" "$out" </dev/null >>"$d/runner.log" 2>&1 &
+  else
+    nohup "$SELF" _exec "$task" "$mode" "$out" </dev/null >>"$d/runner.log" 2>&1 &
+  fi
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    pid=$(cat "$d/pid" 2>/dev/null)
+    [ -n "$pid" ] && break
+    sleep 0.3
+  done
+  [ -n "$pid" ] || { warn "worker did not report a pid; see $d/runner.log"; return 1; }
+  return 0
+}
+
+check_parallel() { # mode task -> dies if workers would share a checkout
+  local t others
+  others=$(running_tasks | grep -v -x -F -- "$2" | tr '\n' ' ')
+  [ -n "${others// /}" ] || return 0
+  if [ "$1" = in-place ]; then
+    die "an in-place worker runs alone, but these are running: $others; wait for them, or run parallel tasks with --worktree"
+  fi
+  for t in $others; do
+    [ "$(task_mode "$t")" = in-place ] && die "$t is running in place in $REPO; wait for it first (run every parallel task with --worktree)"
+  done
+  return 0
+}
+
+print_launch() { # task
+  local task=$1
+  describe_setting MODEL model "$ONEOFF_MODEL"
+  echo "  model:     $DESC_VALUE [$DESC_SOURCE]"
+  describe_setting EFFORT model_reasoning_effort "$ONEOFF_EFFORT"
+  echo "  reasoning: $DESC_VALUE [$DESC_SOURCE]"
+  echo "  logs:      $(task_log "$task")"
+}
+
+cmd_run() {
+  local task="" prompt="" branch="" base="" fg=0 force=0 newsess=0 wsmode="" allowdirty=0
+  ONEOFF_MODEL="" ONEOFF_EFFORT=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --worktree) wsmode=worktree ;;
+      --in-place) wsmode=in-place ;;
+      --allow-dirty) allowdirty=1 ;;
+      --prompt) prompt=${2:?--prompt needs a file}; shift ;;
+      --branch) branch=${2:?--branch needs a name}; shift ;;
+      --base) base=${2:?--base needs a ref}; shift ;;
+      --model) ONEOFF_MODEL=${2:?--model needs a value}; shift ;;
+      --effort) ONEOFF_EFFORT=${2:?--effort needs a value}; shift ;;
+      --foreground) fg=1 ;;
+      --force) force=1 ;;
+      --new-session) newsess=1 ;;
+      -*) die "unknown option $1" ;;
+      *) [ -z "$task" ] || die "unexpected argument $1"; task=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$task" ] || die "usage: orch run <TASK> [options]"
+  valid_task "$task"
+  [ -z "$prompt" ] || prompt=$(cd "$(dirname "$prompt")" 2>/dev/null && echo "$PWD/$(basename "$prompt")") || die "prompt not found"
+  load_config
+  local d wt n running
+  [ -n "$wsmode" ] || wsmode=$(cfg WORKSPACE)
+  if [ "$wsmode" = in-place ] && { [ -n "$branch" ] || [ -n "$base" ]; }; then die "--branch and --base only apply with --worktree"; fi
+  d=$(task_log "$task")
+  if [ "$wsmode" = in-place ]; then wt=$REPO; else wt=$WTROOT/$task; fi
+  [ -n "$prompt" ] || prompt=$STATE/prompts/$task.md
+  [ -s "$prompt" ] || die "prompt file missing or empty: $prompt (create one with: orch new $task)"
+  if grep -q -E '\{\{[A-Z_]+\}\}' "$prompt"; then
+    die "prompt still has unfilled template placeholders: $(grep -o -E '\{\{[A-Z_]+\}\}' "$prompt" | sort -u | tr '\n' ' ')"
+  fi
+  [ "$(task_state "$task")" = running ] && die "$task is already running"
+  if [ -n "$(session_id "$task")" ]; then
+    if [ "$newsess" = 1 ]; then
+      n=1
+      while [ -e "$d/prev$n" ]; do n=$((n + 1)); done
+      mkdir -p "$d/prev$n"
+      find "$d" -mindepth 1 -maxdepth 1 ! -name 'prev*' -exec mv {} "$d/prev$n/" \;
+      echo "archived previous session logs to $d/prev$n"
+    else
+      die "$task already has a Codex session; use 'orch resume $task --prompt FILE', or 'orch run $task --new-session' to start over"
+    fi
+  fi
+  running=$(running_tasks | wc -l | tr -d ' ')
+  if [ "$force" = 0 ] && [ "$running" -ge "$(cfg MAX_WORKERS)" ]; then
+    echo "orch: $running worker(s) running, MAX_WORKERS=$(cfg MAX_WORKERS): $(running_tasks | tr '\n' ' ')" >&2
+    echo "orch: wait for one to finish ('orch wait') or pass --force" >&2
+    exit 3
+  fi
+  check_parallel "$wsmode" "$task"
+
+  if [ "$wsmode" = in-place ]; then
+    if [ "$allowdirty" = 0 ] && [ -n "$(git -C "$REPO" status --porcelain)" ]; then
+      echo "orch: refusing to start in place: $REPO has uncommitted changes:" >&2
+      git -C "$REPO" status --short | head -20 >&2
+      echo "orch: commit or stash them first, pass --allow-dirty if the worker may build on them, or use --worktree" >&2
+      exit 4
+    fi
+    branch=$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "(detached)")
+    base=$(git -C "$REPO" rev-parse HEAD)
+  elif [ -e "$wt" ]; then
+    local wcommon
+    wcommon=$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd)
+    [ "$wcommon" = "$GIT_COMMON" ] || die "$wt exists but is not a worktree of $REPO"
+    [ -n "$base" ] || base=$(base_ref)
+    branch=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "$branch")
+    echo "reusing worktree $wt (branch $branch)"
+  else
+    [ -n "$branch" ] || branch=$(cfg BRANCH_PREFIX)$(echo "$task" | tr '[:upper:]' '[:lower:]')
+    [ -n "$base" ] || base=$(base_ref)
+    mkdir -p "$WTROOT"
+    if git -C "$REPO" show-ref --verify --quiet "refs/heads/$branch"; then
+      git -C "$REPO" worktree add -q "$wt" "$branch" || die "git worktree add failed"
+    else
+      git -C "$REPO" worktree add -q -b "$branch" "$wt" "$base" || die "git worktree add failed (base '$base')"
+    fi
+  fi
+
+  # compose prompt
+  mkdir -p "$d"
+  {
+    cat "$prompt"
+    printf '\n\n---\n\n'
+    if [ -s "$PROJECT_DIR/worker-rules.md" ]; then
+      cat "$PROJECT_DIR/worker-rules.md"
+      printf '\n\n'
+    fi
+    compose_footer "$wsmode" "$wt" "$branch"
+  } >"$d/prompt.md"
+  {
+    echo "task=$task"
+    echo "mode=$wsmode"
+    echo "branch=$branch"
+    echo "base=$base"
+    echo "worktree=$wt"
+    echo "prompt_src=$prompt"
+    echo "model=$ONEOFF_MODEL"
+    echo "effort=$ONEOFF_EFFORT"
+    echo "created_at=$(now_iso)"
+  } >"$d/meta"
+
+  echo "starting $task"
+  if [ "$wsmode" = in-place ]; then
+    echo "  workspace: $REPO (in place; branch $branch at ${base:0:12})"
+  else
+    echo "  worktree:  $wt"
+    echo "  branch:    $branch (base $base)"
+    echo "  disk:      the worktree keeps its own build outputs; remove it once merged (orch cleanup)"
+  fi
+  print_launch "$task"
+  start_worker "$task" run "$d" "$fg"
+  local rc=$?
+  if [ "$fg" = 1 ]; then echo "$task finished: $(task_state "$task") exit=$(cat "$d/exit_code" 2>/dev/null)"; return $rc; fi
+  [ $rc -eq 0 ] || return $rc
+  echo "  pid:       $(cat "$d/pid")"
+  echo "wait with:   orch wait $task   (run in the background)"
+}
+
+cmd_resume() {
+  local task="" prompt="" cont=0 fg=0
+  ONEOFF_MODEL="" ONEOFF_EFFORT=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --prompt) prompt=${2:?--prompt needs a file}; shift ;;
+      --continue) cont=1 ;;
+      --model) ONEOFF_MODEL=${2:?--model needs a value}; shift ;;
+      --effort) ONEOFF_EFFORT=${2:?--effort needs a value}; shift ;;
+      --foreground) fg=1 ;;
+      -*) die "unknown option $1" ;;
+      *) [ -z "$task" ] || die "unexpected argument $1"; task=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$task" ] || die "usage: orch resume <TASK> (--prompt FILE | --continue)"
+  valid_task "$task"
+  { [ -n "$prompt" ] && [ "$cont" = 0 ]; } || { [ -z "$prompt" ] && [ "$cont" = 1 ]; } || die "pass exactly one of --prompt FILE or --continue"
+  if [ -n "$prompt" ]; then
+    prompt=$(cd "$(dirname "$prompt")" 2>/dev/null && echo "$PWD/$(basename "$prompt")") || die "prompt not found"
+    [ -s "$prompt" ] || die "prompt file missing or empty: $prompt"
+  fi
+  load_config
+  local d wt sid n out
+  d=$(task_log "$task")
+  [ -d "$d" ] || die "unknown task $task (no logs in $d)"
+  [ "$(task_state "$task")" = running ] && die "$task is still running"
+  sid=$(session_id "$task")
+  [ -n "$sid" ] || die "$task has no Codex session id (events.jsonl has no thread.started); start it with 'orch run $task --new-session'"
+  check_parallel "$(task_mode "$task")" "$task"
+  wt=$(task_ws "$task")
+  [ -d "$wt" ] || die "worktree missing: $wt"
+  n=1
+  while [ -e "$d/resume$n" ]; do n=$((n + 1)); done
+  out=$d/resume$n
+  mkdir -p "$out"
+  {
+    if [ "$cont" = 1 ]; then cat "$TEMPLATES/continue.md"; else cat "$prompt"; fi
+    printf '\n\n'
+    cat "$TEMPLATES/resume-footer.md"
+  } >"$out/prompt.md"
+  {
+    echo "model=$ONEOFF_MODEL"
+    echo "effort=$ONEOFF_EFFORT"
+    echo "created_at=$(now_iso)"
+  } >"$out/meta"
+  rm -f "$d/actual_model"
+  echo "resuming $task (session $sid) as resume$n"
+  if [ "$(task_mode "$task")" = in-place ]; then echo "  workspace: $wt (in place)"; else echo "  worktree:  $wt"; fi
+  print_launch "$task"
+  start_worker "$task" resume "$out" "$fg"
+  local rc=$?
+  if [ "$fg" = 1 ]; then echo "$task finished: $(task_state "$task") exit=$(cat "$d/exit_code" 2>/dev/null)"; return $rc; fi
+  [ $rc -eq 0 ] || return $rc
+  echo "  pid:       $(cat "$d/pid")"
+  echo "wait with:   orch wait $task   (run in the background)"
+}
+
+# Internal: the supervised worker process.
+exec_worker() { # task mode out
+  local task=$1 mode=$2 out=$3 d wt sid model effort roots r first=1 code=0 child=""
+  d=$(task_log "$task")
+  echo $$ >"$d/pid"
+  echo "$out" >"$d/current"
+  wt=$(task_ws "$task")
+  model=$(sed -n 's/^model=//p' "$out/meta" | tail -1)
+  effort=$(sed -n 's/^effort=//p' "$out/meta" | tail -1)
+  [ -n "$model" ] || model=$(cfg MODEL)
+  [ -n "$effort" ] || effort=$(cfg EFFORT)
+
+  local -a args=(-c "sandbox_mode=\"$(cfg SANDBOX)\"")
+  if [ "$(cfg SANDBOX)" = workspace-write ]; then
+    if truthy "$(cfg NETWORK)"; then args+=(-c sandbox_workspace_write.network_access=true); fi
+    roots=""
+    while IFS= read -r r; do
+      [ -n "$r" ] || continue
+      case "$r" in *\"* | *\\*) warn "skipping writable dir with quote/backslash: $r"; continue ;; esac
+      if [ $first = 1 ]; then roots="\"$r\""; first=0; else roots="$roots,\"$r\""; fi
+    done < <(writable_roots)
+    [ -n "$roots" ] && args+=(-c "sandbox_workspace_write.writable_roots=[$roots]")
+  fi
+  [ -n "$model" ] && args+=(-m "$model")
+  [ -n "$effort" ] && args+=(-c "model_reasoning_effort=\"$effort\"")
+
+  local -a tmo=()
+  case "$(cfg TIMEOUT)" in "" | 0 | none) ;; *) command -v timeout >/dev/null && tmo=(timeout "$(cfg TIMEOUT)") ;; esac
+
+  echo "$(now_iso) start mode=$mode out=$out" >>"$d/runner.log"
+  trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null' TERM INT
+  cd "$wt" || { printf '%s\n' 97 >"$d/exit_code.tmp" && mv -f "$d/exit_code.tmp" "$d/exit_code"; exit 97; }
+  if [ "$mode" = run ]; then
+    ${tmo[@]+"${tmo[@]}"} "$CODEX_BIN" exec "${args[@]}" -C "$wt" --json -o "$out/report.md" - \
+      <"$out/prompt.md" >"$out/events.jsonl" 2>"$out/stderr.log" &
+  else
+    sid=$(session_id "$task")
+    ${tmo[@]+"${tmo[@]}"} "$CODEX_BIN" exec "${args[@]}" resume "$sid" --json -o "$out/report.md" - \
+      <"$out/prompt.md" >"$out/events.jsonl" 2>"$out/stderr.log" &
+  fi
+  child=$!
+  echo "$child" >"$d/child.pid"
+  wait "$child" || code=$?
+  while kill -0 "$child" 2>/dev/null; do code=0; wait "$child" || code=$?; done
+  if [ "$mode" = run ]; then
+    sid=$(head -1 "$out/events.jsonl" 2>/dev/null | sed -n 's/.*"thread_id":"\([^"]*\)".*/\1/p')
+    [ -n "$sid" ] && echo "$sid" >"$d/session_id"
+  elif [ -s "$out/report.md" ]; then
+    cp "$out/report.md" "$d/report.md"
+  fi
+  echo "$(now_iso) exit=$code" >>"$d/runner.log"
+  printf '%s\n' "$code" >"$d/exit_code.tmp" && mv -f "$d/exit_code.tmp" "$d/exit_code"
+  return "$code"
+}
+
+cmd_exec() { load_config; exec_worker "$@"; exit $?; }
+
+cmd_wait() {
+  local interval=15 interval_set=0 idle_arg="" has_idle_arg=0 idle_limit=0 idle tasks=() t st done_any reported=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --interval) interval=${2:?}; interval_set=1; shift ;;
+      --idle-timeout) idle_arg=${2:?}; has_idle_arg=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) valid_task "$1"; tasks+=("$1") ;;
+    esac
+    shift
+  done
+  load_config
+  [ "$has_idle_arg" = 1 ] || idle_arg=$(cfg IDLE_TIMEOUT)
+  idle_limit=$(duration_to_secs "$idle_arg") || die "invalid --idle-timeout '$idle_arg' (use 0/none or <N>[s|m|h|d])"
+  if [ "$interval_set" = 0 ] && [ "$idle_limit" -gt 0 ] && [ "$idle_limit" -lt "$interval" ]; then
+    interval=$idle_limit
+  fi
+  if [ ${#tasks[@]} -eq 0 ]; then
+    while IFS= read -r t; do [ -n "$t" ] && tasks+=("$t"); done < <(running_tasks)
+    [ ${#tasks[@]} -gt 0 ] || { echo "no running workers"; return 0; }
+  fi
+  for t in "${tasks[@]}"; do [ -d "$(task_log "$t")" ] || die "unknown task $t"; done
+  while true; do
+    done_any=0
+    reported=()
+    for t in "${tasks[@]}"; do
+      st=$(task_state "$t")
+      if [ "$st" != running ]; then
+        echo "$t $st exit=$(cat "$(task_log "$t")/exit_code" 2>/dev/null || echo -) report=$(report_status "$t")"
+        done_any=1
+        reported+=("$t")
+      elif [ "$idle_limit" -gt 0 ]; then
+        idle=$(task_idle_secs "$t")
+        if [ "$idle" -ge "$idle_limit" ]; then
+          echo "$t stalled idle=$(human_idle "$idle") (still alive; inspect with 'orch log $t -n 3')"
+          done_any=1
+          reported+=("$t")
+        fi
+      fi
+    done
+    if [ $done_any = 1 ]; then
+      local still=() r skip
+      for t in "${tasks[@]}"; do
+        [ "$(task_state "$t")" = running ] || continue
+        skip=0
+        for r in "${reported[@]}"; do [ "$t" = "$r" ] && { skip=1; break; }; done
+        [ "$skip" = 0 ] && still+=("$t")
+      done
+      [ ${#still[@]} -gt 0 ] && echo "still running: ${still[*]}"
+      return 0
+    fi
+    sleep "$interval"
+  done
+}
+
+elapsed() { # task -> human elapsed since created_at of current run
+  local d c start s
+  d=$(current_out "$1")
+  c=$(sed -n 's/^created_at=//p' "$d/meta" 2>/dev/null | tail -1)
+  [ -n "$c" ] || { echo -; return; }
+  start=$(date -u -d "$c" +%s 2>/dev/null) || { echo -; return; }
+  s=$(($(date -u +%s) - start))
+  if [ -f "$(task_log "$1")/exit_code" ]; then
+    local end
+    end=$(stat -c %Y "$(task_log "$1")/exit_code" 2>/dev/null || stat -f %m "$(task_log "$1")/exit_code" 2>/dev/null) && s=$((end - start))
+  fi
+  printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60))
+}
+
+cmd_status() {
+  local all=0 tasks=() t d st wt br mode idle_limit idle stalled_notes=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) all=1 ;;
+      -*) die "unknown option $1" ;;
+      *) valid_task "$1"; tasks+=("$1") ;;
+    esac
+    shift
+  done
+  load_config
+  idle_limit=$(duration_to_secs "$(cfg IDLE_TIMEOUT)")
+  if [ ${#tasks[@]} -eq 0 ] && [ -d "$LOGS" ]; then
+    for d in $(ls -1tr "$LOGS" 2>/dev/null); do [ -d "$LOGS/$d" ] && tasks+=("$d"); done
+  fi
+  [ ${#tasks[@]} -gt 0 ] || { echo "no workers (state dir $STATE)"; return 0; }
+  printf '%-18s %-12s %-5s %-9s %-26s %-10s %-24s\n' TASK STATE EXIT ELAPSED BRANCH REPORT MODEL/EFFORT
+  for t in "${tasks[@]}"; do
+    d=$(task_log "$t")
+    st=$(task_state "$t")
+    if [ "$st" = running ] && [ "$idle_limit" -gt 0 ]; then
+      idle=$(task_idle_secs "$t")
+      if [ "$idle" -ge "$idle_limit" ]; then
+        st=stalled
+        stalled_notes+=("$t (idle $(human_idle "$idle"))")
+      fi
+    fi
+    wt=$(task_ws "$t")
+    mode=$(task_mode "$t")
+    if [ "$all" = 0 ] && [ "$st" != running ] && [ "$st" != stalled ] && [ "$st" != interrupted ]; then
+      if [ "$mode" = in-place ]; then
+        [ -n "$(find "$d/exit_code" -mmin -1440 2>/dev/null)" ] || continue
+      else
+        [ -d "$wt" ] || continue
+      fi
+    fi
+    br=$(meta_get "$t" branch)
+    [ -n "$br" ] || br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || echo -)
+    [ "$mode" = in-place ] && br="$br (in-place)"
+    printf '%-18s %-12s %-5s %-9s %-26s %-10s %-24s\n' "$t" "$st" "$(cat "$d/exit_code" 2>/dev/null || echo -)" \
+      "$(elapsed "$t")" "$br" "$(report_status "$t")" "$(actual_model "$t")"
+  done
+  if [ ${#stalled_notes[@]} -gt 0 ]; then
+    echo "stalled: ${stalled_notes[*]} — inspect 'orch log <TASK> -n 3', extend 'orch wait <TASK> --idle-timeout 10m', or recover 'orch stop <TASK> && orch resume <TASK> --continue'"
+  fi
+}
+
+cmd_log() {
+  local task="" n=5
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) n=${2:?}; shift ;;
+      -*) die "unknown option $1" ;;
+      *) task=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$task" ] || die "usage: orch log <TASK> [-n N]"
+  valid_task "$task"
+  load_config
+  local out ev
+  out=$(current_out "$task")
+  ev=$out/events.jsonl
+  [ -f "$ev" ] || die "no events yet: $ev"
+  echo "== $task: $(task_state "$task"), $(grep -c '"type":"item.completed","item":{[^}]*"type":"command_execution"' "$ev") commands completed ($ev)"
+  echo "-- last agent messages:"
+  grep -o -E '"type":"agent_message","text":"([^"\\]|\\.)*"' "$ev" | tail -n "$n" |
+    sed -E 's/^"type":"agent_message","text":"//; s/"$//; s/\\n/ /g' | cut -c1-400 | sed 's/^/  * /'
+  echo "-- last commands:"
+  grep '"type":"item.started"' "$ev" | grep -o -E '"command":"([^"\\]|\\.)*"' | tail -n "$n" |
+    sed -E 's/^"command":"//; s/"$//; s/\\n/ /g' | cut -c1-200 | sed 's/^/  $ /'
+  if [ -s "$out/stderr.log" ]; then
+    echo "-- stderr (tail):"
+    tail -n 3 "$out/stderr.log" | cut -c1-300 | sed 's/^/  ! /'
+  fi
+}
+
+cmd_report() {
+  [ $# -eq 1 ] || die "usage: orch report <TASK>"
+  valid_task "$1"
+  load_config
+  local f
+  f=$(task_log "$1")/report.md
+  [ -s "$f" ] || die "no report yet for $1 (state: $(task_state "$1")); see 'orch log $1'"
+  cat "$f"
+}
+
+cmd_stop() {
+  [ $# -eq 1 ] || die "usage: orch stop <TASK>"
+  valid_task "$1"
+  load_config
+  local d pid cpid i
+  d=$(task_log "$1")
+  task_running "$1" || { echo "$1 is not running ($(task_state "$1"))"; return 0; }
+  pid=$(cat "$d/pid" 2>/dev/null)
+  cpid=$(cat "$d/child.pid" 2>/dev/null)
+  touch "$d/stopped"
+  proc_alive "$cpid" && kill -TERM "$cpid" 2>/dev/null
+  proc_alive "$pid" && kill -TERM "$pid" 2>/dev/null
+  for i in $(seq 1 20); do task_running "$1" || break; sleep 0.5; done
+  if task_running "$1"; then
+    proc_alive "$cpid" && kill -KILL "$cpid" 2>/dev/null
+    proc_alive "$pid" && kill -KILL -- "-$pid" 2>/dev/null
+    proc_alive "$pid" && kill -KILL "$pid" 2>/dev/null
+    sleep 0.5
+  fi
+  [ -f "$d/exit_code" ] || echo 143 >"$d/exit_code"
+  echo "$1 stopped"
+}
+
+cleanup_one() { # task delete-branch -> 0 done, 4 refused (reason on stderr)
+  local task=$1 delbranch=$2 wt br base head dirty
+  if [ -d "$(task_log "$task")" ] && [ "$(task_state "$task")" = running ]; then
+    echo "orch: $task is running; stop it first" >&2; return 4
+  fi
+  if [ "$(task_mode "$task")" = in-place ]; then
+    echo "$task ran in place in $REPO: no worktree to remove, branch left alone"; return 0
+  fi
+  wt=$(task_ws "$task")
+  [ "$wt" != "$REPO" ] || { echo "orch: refusing to remove the main worktree" >&2; return 4; }
+  br=$(meta_get "$task" branch)
+  [ -n "$br" ] || br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null)
+  base=$(task_base "$task")
+  head=""
+  if [ -d "$wt" ]; then
+    dirty=$(git -C "$wt" status --porcelain 2>/dev/null)
+    if [ -n "$dirty" ]; then
+      echo "orch: refusing to remove $task: $wt has uncommitted changes:" >&2
+      echo "$dirty" | head -10 >&2
+      return 4
+    fi
+    head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
+  elif [ -n "$br" ] && git -C "$REPO" show-ref --verify --quiet "refs/heads/$br"; then
+    head=$br
+  fi
+  if [ -n "$head" ] && ! git -C "$REPO" merge-base --is-ancestor "$head" "$base"; then
+    echo "orch: refusing to remove $task: ${br:-its HEAD} has commits not merged into $base:" >&2
+    git -C "$REPO" log --oneline "$base..$head" | head -10 >&2
+    return 4
+  fi
+  if [ -d "$wt" ]; then git -C "$REPO" worktree remove "$wt" && echo "removed worktree $wt" || return 4; fi
+  if [ "$delbranch" = 1 ] && [ -n "$br" ] && git -C "$REPO" show-ref --verify --quiet "refs/heads/$br"; then
+    git -C "$REPO" branch -d "$br" >/dev/null && echo "deleted branch $br"
+  fi
+  return 0
+}
+
+cmd_cleanup() {
+  local task="" delbranch=0 merged=0 p t rc=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --delete-branch) delbranch=1 ;;
+      --merged) merged=1 ;;
+      -*) die "unknown option $1" ;;
+      *) task=$1 ;;
+    esac
+    shift
+  done
+  { [ -n "$task" ] && [ "$merged" = 0 ]; } || { [ -z "$task" ] && [ "$merged" = 1 ]; } ||
+    die "usage: orch cleanup <TASK> [--delete-branch] | orch cleanup --merged [--delete-branch]"
+  load_config
+  if [ "$merged" = 0 ]; then
+    valid_task "$task"
+    cleanup_one "$task" "$delbranch" || exit 4
+    echo "logs kept in $(task_log "$task")"
+    return 0
+  fi
+  local err
+  err=$(mktemp)
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    t=$(basename "$p")
+    cleanup_one "$t" "$delbranch" 2>"$err" || { rc=4; echo "kept $t: $(head -1 "$err" | sed 's/^orch: //')"; }
+  done < <(worker_worktrees)
+  rm -f "$err"
+  echo "logs kept in $LOGS"
+  return 0
+}
+
+cmd_worktrees() {
+  load_config
+  local wts p t br base merged dirty st k total=0 n=0 removable=()
+  wts=$(worker_worktrees)
+  [ -n "$wts" ] || { echo "no worker worktrees under $WTROOT"; return 0; }
+  printf '%-18s %7s  %-26s %-7s %-6s %-12s\n' TASK SIZE BRANCH MERGED DIRTY STATE
+  while IFS= read -r p; do
+    t=$(basename "$p")
+    k=$(du -sk "$p" 2>/dev/null | cut -f1)
+    total=$((total + ${k:-0}))
+    n=$((n + 1))
+    br=$(git -C "$p" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "(detached)")
+    base=$(task_base "$t")
+    if git -C "$REPO" merge-base --is-ancestor "$(git -C "$p" rev-parse HEAD)" "$base" 2>/dev/null; then merged=yes; else merged=no; fi
+    dirty=$(git -C "$p" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    if [ -d "$(task_log "$t")" ]; then st=$(task_state "$t"); else st=-; fi
+    printf '%-18s %7s  %-26s %-7s %-6s %-12s\n' "$t" "$(human_k "${k:-0}")" "$br" "$merged" "$dirty" "$st"
+    [ "$merged" = yes ] && [ "$dirty" = 0 ] && [ "$st" != running ] && removable+=("$t")
+  done <<<"$wts"
+  echo "total: $n worktree(s), $(human_k "$total") under $WTROOT"
+  echo "Each worktree keeps its own build outputs (for example Rust target/, node_modules)."
+  if [ ${#removable[@]} -gt 0 ]; then
+    echo "merged and clean, removable without losing work: ${removable[*]}"
+    echo "  orch cleanup --merged --delete-branch    (or: orch cleanup <TASK> [--delete-branch])"
+  fi
+}
+
+# ---------------------------------------------------------------- main
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  config) cmd_config "$@" ;;
+  init) cmd_init "$@" ;;
+  new) cmd_new "$@" ;;
+  run) cmd_run "$@" ;;
+  resume) cmd_resume "$@" ;;
+  wait) cmd_wait "$@" ;;
+  status | ls) cmd_status "$@" ;;
+  log | logs) cmd_log "$@" ;;
+  report) cmd_report "$@" ;;
+  stop) cmd_stop "$@" ;;
+  cleanup) cmd_cleanup "$@" ;;
+  worktrees | disk) cmd_worktrees "$@" ;;
+  _exec) cmd_exec "$@" ;;
+  version | --version | -V) echo "orch $ORCH_VERSION" ;;
+  help | --help | -h) usage ;;
+  *) echo "orch: unknown command '$cmd'" >&2; usage >&2; exit 2 ;;
+esac

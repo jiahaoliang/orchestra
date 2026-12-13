@@ -123,8 +123,18 @@ Run `orch help` for the full command list. Settings, file layout and troubleshoo
 
 ## Development
 
+Edit the single-source files under `shared/` (`shared/bin/orch` and `shared/templates/`), then sync them into both self-contained plugin directories before committing:
+
 ```bash
-bash tests/run.sh      # orch tests against a fake Codex CLI in throwaway repos
+bash scripts/sync.sh              # sync shared/bin/orch and shared/templates/ into plugins/
+bash scripts/sync.sh --check      # verify plugins/ match shared/
+bash tests/run.sh                 # orch tests against a fake Codex CLI in throwaway repos
 claude plugin validate .
 agy plugin validate --strict plugins/orchestra-agy
+```
+
+An experimental zero-dependency Node.js port is also staged at [shared/bin/orch.mjs](shared/bin/orch.mjs) (inactive by default; plugins continue using the Bash `orch` CLI):
+
+```bash
+ORCH_TEST_BIN=shared/bin/orch.mjs bash tests/run.sh
 ```
